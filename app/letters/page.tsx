@@ -5,9 +5,9 @@ import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import {
   encryptText, decryptText, looksEncrypted,
-  importPrivateKey, importPublicKey, deriveSharedKey,
-  generateKeyPair, exportPublicKey, exportPrivateKey,
+  importPublicKey, deriveSharedKey,
 } from '@/lib/e2ee'
+import { getStoredPrivateKey, generateAndStoreKeyPair } from '@/lib/keyStore'
 
 const VIEW_OPTIONS = [
   { s: 5, label: '5s' },
@@ -39,40 +39,25 @@ function autoViewSeconds(text: string) {
 }
 
 async function ensureMyKeys(userId: string) {
-  let privJwkStr = localStorage.getItem('vanish_priv_key')
-  let privKey: CryptoKey | undefined
-  let pubKeyStr: string | undefined
+  let privKey = await getStoredPrivateKey()
 
   const { data: me } = await supabase
     .from('profiles')
     .select('public_key')
     .eq('id', userId)
     .maybeSingle()
-  pubKeyStr = me?.public_key || undefined
+  let pubKeyStr = me?.public_key || undefined
 
-  if (!privJwkStr || !pubKeyStr) {
+  if (!privKey || !pubKeyStr) {
     try {
-      const pair = await generateKeyPair()
-      const expPub = await exportPublicKey(pair.publicKey)
-      const expPriv = await exportPrivateKey(pair.privateKey)
-      localStorage.setItem('vanish_priv_key', JSON.stringify(expPriv))
-      await supabase.from('profiles').update({ public_key: expPub }).eq('id', userId)
-      pubKeyStr = expPub
-      privJwkStr = JSON.stringify(expPriv)
-    } catch {
-      /* ignore */
-    }
+      const generated = await generateAndStoreKeyPair()
+      privKey = generated.privateKey
+      await supabase.from('profiles').update({ public_key: generated.publicKeyJwk }).eq('id', userId)
+      pubKeyStr = generated.publicKeyJwk
+    } catch {}
   }
 
-  if (privJwkStr) {
-    try {
-      privKey = await importPrivateKey(JSON.parse(privJwkStr))
-    } catch {
-      /* ignore */
-    }
-  }
-
-  return { privKey, pubKeyStr }
+  return { privKey: privKey || undefined, pubKeyStr }
 }
 
 export default function LettersPage() {
@@ -106,13 +91,8 @@ export default function LettersPage() {
 
   useEffect(() => {
     const init = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
-      if (!user) {
-        router.push('/auth')
-        return
-      }
+      const { data: { user } } = await supabase.auth.getUser()
+      if (!user) { router.push('/auth'); return }
       const { data: profile } = await supabase
         .from('profiles')
         .select('status, suspended_until')
@@ -124,13 +104,8 @@ export default function LettersPage() {
         return
       }
       if (profile?.status === 'suspended') {
-        const until = profile.suspended_until
-          ? new Date(profile.suspended_until).getTime()
-          : null
-        if (!until || until > Date.now()) {
-          router.push('/appeal')
-          return
-        }
+        const until = profile.suspended_until ? new Date(profile.suspended_until).getTime() : null
+        if (!until || until > Date.now()) { router.push('/appeal'); return }
       }
       setUser(user)
       await ensureMyKeys(user.id)
@@ -138,23 +113,12 @@ export default function LettersPage() {
 
       const ch = supabase
         .channel(`letters-inbox-${user.id}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'letters',
-            filter: `to_id=eq.${user.id}`,
-          },
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'letters', filter: `to_id=eq.${user.id}` },
           (payload) => {
             const row: any = payload.new
             if (!row || row.read_at) return
-            setLetters((prev) => {
-              if (prev.some((l) => l.id === row.id)) return prev
-              return [row, ...prev]
-            })
-          }
-        )
+            setLetters((prev) => (prev.some((l) => l.id === row.id) ? prev : [row, ...prev]))
+          })
         .subscribe()
 
       try {
@@ -164,9 +128,7 @@ export default function LettersPage() {
           setTab('send')
           sessionStorage.removeItem('letter_to')
         }
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       setLoading(false)
     }
     init()
@@ -181,10 +143,7 @@ export default function LettersPage() {
         setSecsLeft(null)
         setVanishedLetter(true)
         if (letter?.id) {
-          await supabase
-            .from('letters')
-            .update({ read_at: new Date().toISOString() })
-            .eq('id', letter.id)
+          await supabase.from('letters').update({ read_at: new Date().toISOString() }).eq('id', letter.id)
           await supabase.from('letters').delete().eq('id', letter.id)
           setLetters((prev) => prev.filter((l) => l.id !== letter.id))
         }
@@ -194,9 +153,7 @@ export default function LettersPage() {
     timerRef.current = setInterval(() => {
       setSecsLeft((s) => (s === null ? null : s - 1))
     }, 1000)
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current)
-    }
+    return () => { if (timerRef.current) clearInterval(timerRef.current) }
   }, [reading, secsLeft])
 
   const resolveTarget = async (input: string) => {
@@ -244,9 +201,7 @@ export default function LettersPage() {
     const { data } = await supabase
       .from('blocks')
       .select('id')
-      .or(
-        `and(blocker_id.eq.${a},blocked_id.eq.${b}),and(blocker_id.eq.${b},blocked_id.eq.${a})`
-      )
+      .or(`and(blocker_id.eq.${a},blocked_id.eq.${b}),and(blocker_id.eq.${b},blocked_id.eq.${a})`)
       .limit(1)
     return !!(data && data.length)
   }
@@ -261,32 +216,15 @@ export default function LettersPage() {
       setMessage('Please confirm the safety note first')
       return
     }
-    if (!toInput.trim() || !body.trim()) {
-      setMessage('Recipient and message required')
-      return
-    }
-    if (body.trim().length > 500) {
-      setMessage('Max 500 characters')
-      return
-    }
+    if (!toInput.trim() || !body.trim()) { setMessage('Recipient and message required'); return }
+    if (body.trim().length > 500) { setMessage('Max 500 characters'); return }
+
     const resolved = await resolveTarget(toInput)
-    if (resolved.error || !resolved.target) {
-      setMessage(resolved.error || 'User not found')
-      return
-    }
+    if (resolved.error || !resolved.target) { setMessage(resolved.error || 'User not found'); return }
     const target = resolved.target
-    if (target.id === user.id) {
-      setMessage('You cannot send a letter to yourself')
-      return
-    }
-    if (target.is_offline) {
-      setMessage('User is not found')
-      return
-    }
-    if (await isBlockedEitherWay(user.id, target.id)) {
-      setMessage('User is not found')
-      return
-    }
+    if (target.id === user.id) { setMessage('You cannot send a letter to yourself'); return }
+    if (target.is_offline) { setMessage('User is not found'); return }
+    if (await isBlockedEitherWay(user.id, target.id)) { setMessage('User is not found'); return }
 
     if (!target.public_key) {
       setMessage('Recipient has not opened the app yet to set up encryption keys.')
@@ -330,9 +268,7 @@ export default function LettersPage() {
       setMessage(error.message)
       setMessageOk(false)
     } else {
-      setMessage(
-        `✓ Letter encrypted and sent. When opened, it vanishes after ${secs}s.`
-      )
+      setMessage(`✓ Letter encrypted and sent. When opened, it vanishes after ${secs}s.`)
       setMessageOk(true)
       setBody('')
       setToInput('')
@@ -341,9 +277,7 @@ export default function LettersPage() {
   }
 
   const parseViewSeconds = (letter: any) => {
-    if (letter.view_seconds && Number(letter.view_seconds) > 0) {
-      return Number(letter.view_seconds)
-    }
+    if (letter.view_seconds && Number(letter.view_seconds) > 0) return Number(letter.view_seconds)
     const m = String(letter.body || '').match(/^\[\[view:(\d+)\]\]\n?/)
     if (m) return Math.min(240, Math.max(5, Number(m[1])))
     return autoViewSeconds(String(letter.body || ''))
@@ -363,14 +297,10 @@ export default function LettersPage() {
     const letter = openSafety
     setOpenSafety(null)
     if (!letter || !user) return
-
     setVanishedLetter(false)
 
-    // Strip optional timer tag BEFORE checking ciphertext prefix
     let rawBody = String(letter.body || '')
-    if (/^\[\[view:\d+\]\]\n?/.test(rawBody)) {
-      rawBody = rawBody.replace(/^\[\[view:\d+\]\]\n?/, '')
-    }
+    if (/^\[\[view:\d+\]\]\n?/.test(rawBody)) rawBody = rawBody.replace(/^\[\[view:\d+\]\]\n?/, '')
 
     let plainBody = rawBody
     if (looksEncrypted(rawBody)) {
@@ -390,16 +320,11 @@ export default function LettersPage() {
             const sharedKey = await deriveSharedKey(myPriv, senderPub)
             plainBody = await decryptText(convId, rawBody, sharedKey)
             decrypted = true
-          } catch {
-            /* fall back to legacy */
-          }
+          } catch {}
         }
         if (!decrypted) {
-          try {
-            plainBody = await decryptText(convId, rawBody)
-          } catch {
-            plainBody = '[Unable to decrypt message securely]'
-          }
+          try { plainBody = await decryptText(convId, rawBody) }
+          catch { plainBody = '[Unable to decrypt message securely]' }
         }
       } catch {
         plainBody = '[Unable to decrypt message securely]'
@@ -407,7 +332,6 @@ export default function LettersPage() {
     }
 
     plainBody = plainBody.replace(/^\[\[view:\d+\]\]\n?/, '')
-
     setReading({ ...letter, body: plainBody })
     setSecsLeft(parseViewSeconds(letter))
   }
@@ -418,10 +342,7 @@ export default function LettersPage() {
     if (timerRef.current) clearInterval(timerRef.current)
     setReading(null)
     setSecsLeft(null)
-    await supabase
-      .from('letters')
-      .update({ read_at: new Date().toISOString() })
-      .eq('id', letter.id)
+    await supabase.from('letters').update({ read_at: new Date().toISOString() }).eq('id', letter.id)
     await supabase.from('letters').delete().eq('id', letter.id)
     setLetters((prev) => prev.filter((l) => l.id !== letter.id))
   }
@@ -448,62 +369,34 @@ export default function LettersPage() {
           ← Back to Home
         </button>
         <h1 className="text-3xl font-bold mb-2">Letters</h1>
-        <p className="text-zinc-500 text-sm mb-6">
-          Encrypted one-time notes. Read once — timer runs, then gone.
-        </p>
+        <p className="text-zinc-500 text-sm mb-6">Encrypted one-time notes. Read once — timer runs, then gone.</p>
         <div className="flex gap-2 mb-6">
           <button
             onClick={() => setTab('inbox')}
-            className={`flex-1 py-2.5 rounded-xl text-sm font-medium ${
-              tab === 'inbox'
-                ? 'bg-cyan-500 text-black'
-                : 'bg-zinc-900 border border-zinc-800'
-            }`}
+            className={`flex-1 py-2.5 rounded-xl text-sm font-medium ${tab === 'inbox' ? 'bg-cyan-500 text-black' : 'bg-zinc-900 border border-zinc-800'}`}
           >
             Inbox {letters.length > 0 ? `(${letters.length})` : ''}
           </button>
           <button
-            onClick={() => {
-              setTab('send')
-              setMessage('')
-              setMessageOk(false)
-              setSafetyAlert(false)
-            }}
-            className={`flex-1 py-2.5 rounded-xl text-sm font-medium ${
-              tab === 'send'
-                ? 'bg-cyan-500 text-black'
-                : 'bg-zinc-900 border border-zinc-800'
-            }`}
+            onClick={() => { setTab('send'); setMessage(''); setMessageOk(false); setSafetyAlert(false) }}
+            className={`flex-1 py-2.5 rounded-xl text-sm font-medium ${tab === 'send' ? 'bg-cyan-500 text-black' : 'bg-zinc-900 border border-zinc-800'}`}
           >
             Send
           </button>
         </div>
         {tab === 'send' ? (
           <div className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 backdrop-blur-sm">
-            <div
-              className={`rounded-xl border p-3 transition ${
-                safetyAlert
-                  ? 'border-red-500 bg-red-600/20 ring-2 ring-red-500/50'
-                  : 'border-amber-500/25 bg-amber-500/5'
-              }`}
-            >
-              <p
-                className={`text-xs mb-2 font-bold uppercase tracking-wide ${
-                  safetyAlert ? 'text-red-300' : 'text-amber-100/90'
-                }`}
-              >
+            <div className={`rounded-xl border p-3 transition ${safetyAlert ? 'border-red-500 bg-red-600/20 ring-2 ring-red-500/50' : 'border-amber-500/25 bg-amber-500/5'}`}>
+              <p className={`text-xs mb-2 font-bold uppercase tracking-wide ${safetyAlert ? 'text-red-300' : 'text-amber-100/90'}`}>
                 {safetyAlert ? 'Action required' : 'Safety'}
               </p>
               <ul className="text-[11px] text-zinc-400 space-y-1.5 list-disc pl-4 mb-3">
                 <li>Do not share passwords, codes, or payment details.</li>
                 <li>Letters are E2E encrypted. Timer deletes them.</li>
-                <li>
-                  If something feels wrong, do not engage — report when you can.
-                </li>
+                <li>If something feels wrong, do not engage — report when you can.</li>
               </ul>
               <p className="text-[11px] font-semibold text-cyan-300/95 leading-relaxed uppercase tracking-wide mb-3">
-                NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT SHARE
-                SECRETS YOU CANNOT AFFORD TO EXPOSE.
+                NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT SHARE SECRETS YOU CANNOT AFFORD TO EXPOSE.
               </p>
               <label className="flex items-start gap-2 cursor-pointer">
                 <input
@@ -511,24 +404,16 @@ export default function LettersPage() {
                   checked={acceptedSafety}
                   onChange={(e) => {
                     setAcceptedSafety(e.target.checked)
-                    if (e.target.checked) {
-                      setSafetyAlert(false)
-                      setMessage('')
-                      setMessageOk(false)
-                    }
+                    if (e.target.checked) { setSafetyAlert(false); setMessage(''); setMessageOk(false) }
                   }}
                   className="mt-0.5 accent-cyan-500"
                 />
-                <span className="text-[11px] text-zinc-300">
-                  I understand — send letter
-                </span>
+                <span className="text-[11px] text-zinc-300">I understand — send letter</span>
               </label>
             </div>
             {safetyAlert && (
               <div className="rounded-xl border-2 border-red-500 bg-red-600 px-4 py-3.5 text-center shadow-[0_0_24px_rgba(220,38,38,0.35)] animate-pulse">
-                <p className="text-sm sm:text-base font-bold text-white tracking-wide">
-                  Please confirm the safety note first
-                </p>
+                <p className="text-sm sm:text-base font-bold text-white tracking-wide">Please confirm the safety note first</p>
               </div>
             )}
             <input
@@ -544,11 +429,7 @@ export default function LettersPage() {
                   key={o.s}
                   type="button"
                   onClick={() => setViewSeconds(o.s)}
-                  className={`text-xs px-2.5 py-1.5 rounded-lg border ${
-                    viewSeconds === o.s
-                      ? 'bg-cyan-500 text-black border-cyan-400'
-                      : 'bg-zinc-900 border-zinc-700 text-zinc-300'
-                  }`}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border ${viewSeconds === o.s ? 'bg-cyan-500 text-black border-cyan-400' : 'bg-zinc-900 border-zinc-700 text-zinc-300'}`}
                 >
                   {o.label}
                 </button>
@@ -562,20 +443,9 @@ export default function LettersPage() {
               className="w-full p-3 rounded-xl bg-black/40 border border-zinc-700 text-sm"
             />
             <p className="text-xs text-zinc-500">{body.length}/500</p>
-            <button
-              onClick={sendLetter}
-              className="w-full bg-cyan-500 text-black font-medium py-3 rounded-xl"
-            >
-              Send letter
-            </button>
+            <button onClick={sendLetter} className="w-full bg-cyan-500 text-black font-medium py-3 rounded-xl">Send letter</button>
             {message && !safetyAlert && (
-              <div
-                className={`rounded-xl px-4 py-3 text-center text-sm font-medium border ${
-                  messageOk
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                    : 'bg-red-500/10 border-red-500/30 text-red-300'
-                }`}
-              >
+              <div className={`rounded-xl px-4 py-3 text-center text-sm font-medium border ${messageOk ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300' : 'bg-red-500/10 border-red-500/30 text-red-300'}`}>
                 {message}
               </div>
             )}
@@ -592,15 +462,14 @@ export default function LettersPage() {
                   className="w-full text-left p-4 rounded-2xl bg-zinc-900/60 border border-zinc-800 hover:border-cyan-700 transition"
                 >
                   <p className="text-sm text-cyan-400">Tap to read once</p>
-                  <p className="text-xs text-zinc-500 mt-1">
-                    {new Date(l.created_at).toLocaleString()}
-                  </p>
+                  <p className="text-xs text-zinc-500 mt-1">{new Date(l.created_at).toLocaleString()}</p>
                 </button>
               ))
             )}
           </div>
         )}
       </div>
+
       {openSafety && !reading && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-zinc-950 border border-cyan-500/20 rounded-3xl p-6">
@@ -611,63 +480,38 @@ export default function LettersPage() {
               <li>If something feels wrong, close and do not engage.</li>
             </ul>
             <p className="text-xs sm:text-sm font-semibold text-cyan-300/95 mb-5 leading-relaxed uppercase tracking-wide">
-              NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT SHARE
-              SECRETS YOU CANNOT AFFORD TO EXPOSE.
+              NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT SHARE SECRETS YOU CANNOT AFFORD TO EXPOSE.
             </p>
             <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setOpenSafety(null)}
-                className="flex-1 bg-zinc-800 py-3 rounded-xl"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={acceptOpenSafety}
-                className="flex-1 bg-cyan-500 text-black font-medium py-3 rounded-xl"
-              >
-                I understand — Open
-              </button>
+              <button type="button" onClick={() => setOpenSafety(null)} className="flex-1 bg-zinc-800 py-3 rounded-xl">Cancel</button>
+              <button type="button" onClick={acceptOpenSafety} className="flex-1 bg-cyan-500 text-black font-medium py-3 rounded-xl">I understand — Open</button>
             </div>
           </div>
         </div>
       )}
+
       {reading && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm">
             <div className="rounded-3xl border-2 border-cyan-400/70 bg-zinc-950 shadow-[0_0_48px_rgba(34,211,238,0.22)] overflow-hidden">
               <div className="bg-cyan-500/20 border-b border-cyan-400/40 px-4 py-3 flex items-center justify-between">
-                <p className="text-[11px] font-bold text-cyan-300 uppercase tracking-[0.2em]">
-                  One-time letter
-                </p>
-                <p className="text-sm font-semibold text-cyan-200">
-                  {secsLeft !== null ? `${secsLeft}s` : ''}
-                </p>
+                <p className="text-[11px] font-bold text-cyan-300 uppercase tracking-[0.2em]">One-time letter</p>
+                <p className="text-sm font-semibold text-cyan-200">{secsLeft !== null ? `${secsLeft}s` : ''}</p>
               </div>
               <div className="p-5 space-y-4">
                 <div className="rounded-2xl bg-zinc-900 border border-zinc-600 px-4 py-3.5">
-                  <p className="text-[10px] text-zinc-500 uppercase tracking-wide mb-2 font-medium">
-                    Message
-                  </p>
-                  <p className="text-[15px] leading-relaxed text-zinc-50 whitespace-pre-wrap break-words">
-                    {reading.body}
-                  </p>
+                  <p className="text-[10px] text-zinc-500 uppercase tracking-wide mb-2 font-medium">Message</p>
+                  <p className="text-[15px] leading-relaxed text-zinc-50 whitespace-pre-wrap break-words">{reading.body}</p>
                 </div>
                 <div className="rounded-xl border border-amber-500/45 bg-amber-500/10 px-3 py-2.5">
                   <p className="text-[10px] font-semibold text-amber-200/95 leading-relaxed uppercase tracking-wide">
-                    NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT
-                    SHARE SECRETS YOU CANNOT AFFORD TO EXPOSE.
+                    NO ONLINE SERVICE CAN GUARANTEE PERFECT SECURITY. DO NOT SHARE SECRETS YOU CANNOT AFFORD TO EXPOSE.
                   </p>
                 </div>
                 <p className="text-[11px] text-zinc-500 text-center">
-                  Timer runs even if you leave this screen. Letter vanishes when
-                  time hits zero.
+                  Timer runs even if you leave this screen. Letter vanishes when time hits zero.
                 </p>
-                <button
-                  onClick={finishReading}
-                  className="w-full bg-cyan-500 hover:bg-cyan-400 text-black font-semibold py-3 rounded-xl"
-                >
+                <button onClick={finishReading} className="w-full bg-cyan-500 hover:bg-cyan-400 text-black font-semibold py-3 rounded-xl">
                   Done — vanish letter
                 </button>
               </div>
@@ -675,22 +519,13 @@ export default function LettersPage() {
           </div>
         </div>
       )}
+
       {vanishedLetter && !reading && (
         <div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-zinc-950 border border-cyan-500/30 rounded-3xl p-6 text-center">
-            <p className="text-xl font-semibold text-cyan-400 mb-2">
-              Letter vanished
-            </p>
-            <p className="text-sm text-zinc-400 mb-6">
-              Time is up. This note is gone.
-            </p>
-            <button
-              type="button"
-              onClick={() => setVanishedLetter(false)}
-              className="w-full bg-cyan-500 text-black font-semibold py-3 rounded-xl"
-            >
-              OK
-            </button>
+            <p className="text-xl font-semibold text-cyan-400 mb-2">Letter vanished</p>
+            <p className="text-sm text-zinc-400 mb-6">Time is up. This note is gone.</p>
+            <button type="button" onClick={() => setVanishedLetter(false)} className="w-full bg-cyan-500 text-black font-semibold py-3 rounded-xl">OK</button>
           </div>
         </div>
       )}

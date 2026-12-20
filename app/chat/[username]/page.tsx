@@ -5,9 +5,9 @@ import { useRouter, useParams } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import {
   encryptText, decryptText, looksEncrypted, encryptBytes, decryptBytes,
-  generateSafetyCode, importPrivateKey, importPublicKey, deriveSharedKey,
-  generateKeyPair, exportPublicKey, exportPrivateKey
+  generateSafetyCode, importPublicKey, deriveSharedKey,
 } from '@/lib/e2ee'
+import { getStoredPrivateKey, generateAndStoreKeyPair } from '@/lib/keyStore'
 
 const REPORT_TYPES = ['Spam', 'Harassment', 'Threats', 'Scam / fraud', 'Sexual content', 'Hate / abuse', 'Other']
 const DURATION_OPTIONS = [{ minutes: 30, label: '30m' }, { minutes: 60, label: '1h' }, { minutes: 180, label: '3h' }]
@@ -19,10 +19,12 @@ function isUsernameActive(profile: any) {
   if (!profile?.username) return false
   if (profile.is_permanent_username) return true
   if (!profile.username_claimed_at) return false
-  const hoursPassed = (Date.now() - new Date(profile.username_claimed_at).getTime()) / (1000 * 60 * 60)
-  return hoursPassed < 24
+  return (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000 < 24
 }
-function asIdList(v: any): string[] { if (!v) return []; return Array.isArray(v) ? v.filter(Boolean) : [] }
+function asIdList(v: any): string[] {
+  if (!v) return []
+  return Array.isArray(v) ? v.filter(Boolean) : []
+}
 function asDurationMap(v: any): Record<string, number> {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
   const out: Record<string, number> = {}
@@ -43,9 +45,7 @@ async function resolveStorageFetchUrl(url: string): Promise<string> {
     path = url
   }
   if (!path) return url
-  const { data, error } = await supabase.storage
-    .from('chat-photos')
-    .createSignedUrl(path, 300)
+  const { data, error } = await supabase.storage.from('chat-photos').createSignedUrl(path, 300)
   return error || !data?.signedUrl ? url : data.signedUrl
 }
 
@@ -95,10 +95,10 @@ async function mediaDisplayUrl(convId: string, url: string, isEnc: boolean, aesK
     const bytes = new Uint8Array(plain)
     const copy = new Uint8Array(bytes.byteLength)
     copy.set(bytes)
-    const mime = guessMimeFromUrl(url)
-    const blob = new Blob([copy], { type: mime })
-    return URL.createObjectURL(blob)
-  } catch { return fetchUrl }
+    return URL.createObjectURL(new Blob([copy], { type: guessMimeFromUrl(url) }))
+  } catch {
+    return fetchUrl
+  }
 }
 
 export default function ChatPage() {
@@ -212,16 +212,10 @@ export default function ChatPage() {
   useEffect(() => {
     const handleVisibilityChange = () => {
       const chatContainer = document.getElementById('chat-messages-container')
-      if (document.hidden && chatContainer) {
-        chatContainer.style.filter = 'blur(20px)'
-      } else if (chatContainer) {
-        chatContainer.style.filter = 'none'
-      }
+      if (chatContainer) chatContainer.style.filter = document.hidden ? 'blur(20px)' : 'none'
     }
     document.addEventListener('visibilitychange', handleVisibilityChange)
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-    }
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange)
   }, [])
 
   useEffect(() => {
@@ -233,19 +227,9 @@ export default function ChatPage() {
       setUser(user)
 
       const { data: myProfile, error: myError } = await supabase
-        .from('profiles')
-        .select(PROFILE_COLS)
-        .eq('id', user.id)
-        .maybeSingle()
-
-      if (myError) {
-        alert("Database Error: " + myError.message)
-        setBlocked(true)
-        setLoading(false)
-        return
-      }
+        .from('profiles').select(PROFILE_COLS).eq('id', user.id).maybeSingle()
+      if (myError) { alert("Database Error: " + myError.message); setBlocked(true); setLoading(false); return }
       if (!myProfile) { router.push('/auth'); return }
-
       if (myProfile.status === 'banned') { await supabase.auth.signOut(); router.push('/auth'); return }
       if (myProfile.status === 'suspended') {
         const until = myProfile.suspended_until ? new Date(myProfile.suspended_until).getTime() : null
@@ -254,48 +238,36 @@ export default function ChatPage() {
       if (!isUsernameActive(myProfile)) { router.push('/username'); return }
 
       const { data: targetProfile, error: targetError } = await supabase
-        .from('profiles')
-        .select(PROFILE_COLS)
-        .ilike('username', targetUsername)
-        .maybeSingle()
-
+        .from('profiles').select(PROFILE_COLS).ilike('username', targetUsername).maybeSingle()
       if (targetError || !targetProfile || !isUsernameActive(targetProfile)) {
-        setBlocked(true)
-        setLoading(false)
-        return
+        setBlocked(true); setLoading(false); return
       }
       setTargetUser(targetProfile)
 
-      const { data: blocks } = await supabase
-        .from('blocks')
-        .select('id')
+      const { data: blocks } = await supabase.from('blocks').select('id')
         .or(`and(blocker_id.eq.${user.id},blocked_id.eq.${targetProfile.id}),and(blocker_id.eq.${targetProfile.id},blocked_id.eq.${user.id})`)
       if (blocks && blocks.length > 0) { setBlocked(true); setLoading(false); return }
 
       const convId = [myProfile.username, targetProfile.username].sort().join('_')
       setConversationId(convId)
 
+      // --- keyStore + ECDH derivation ---
       let aesKey: CryptoKey | undefined = undefined
-      let myPubKey = myProfile.public_key
-      let targetPubKey = targetProfile.public_key
-      let privKeyJwkStr = localStorage.getItem('vanish_priv_key')
+      let myPubKey = myProfile.public_key as string | undefined
+      const targetPubKey = targetProfile.public_key as string | undefined
 
-      if (!privKeyJwkStr || !myPubKey) {
+      let privKey = await getStoredPrivateKey()
+      if (!privKey || !myPubKey) {
         try {
-          const pair = await generateKeyPair()
-          const exportedPub = await exportPublicKey(pair.publicKey)
-          const exportedPriv = await exportPrivateKey(pair.privateKey)
-          localStorage.setItem('vanish_priv_key', JSON.stringify(exportedPriv))
-          await supabase.from('profiles').update({ public_key: exportedPub }).eq('id', user.id)
-          myPubKey = exportedPub
-          privKeyJwkStr = JSON.stringify(exportedPriv)
+          const generated = await generateAndStoreKeyPair()
+          privKey = generated.privateKey
+          await supabase.from('profiles').update({ public_key: generated.publicKeyJwk }).eq('id', user.id)
+          myPubKey = generated.publicKeyJwk
         } catch (e) { console.warn("Failed to auto-generate keys", e) }
       }
 
-      if (privKeyJwkStr && myPubKey && targetPubKey) {
+      if (privKey && myPubKey && targetPubKey) {
         try {
-          const privKeyJwk = JSON.parse(privKeyJwkStr)
-          const privKey = await importPrivateKey(privKeyJwk)
           const pubKey = await importPublicKey(targetPubKey)
           aesKey = await deriveSharedKey(privKey, pubKey)
           setSharedAesKey(aesKey)
@@ -304,15 +276,11 @@ export default function ChatPage() {
           setSafetyCode(code)
         } catch (e) { console.warn("ECDH derivation failed", e) }
       } else if (!targetPubKey) {
-        // No fake legacy safety code derived from public convId
         setSafetyCode('')
       }
 
       const { data: settings } = await supabase
-        .from('conversation_settings')
-        .select('*')
-        .eq('conversation_id', convId)
-        .maybeSingle()
+        .from('conversation_settings').select('*').eq('conversation_id', convId).maybeSingle()
 
       let map = asDurationMap(settings?.duration_by_user)
       if (Object.keys(map).length === 0 && settings?.duration_minutes && [30, 60, 180].includes(settings.duration_minutes)) {
@@ -329,12 +297,8 @@ export default function ChatPage() {
       await supabase.from('messages').delete().eq('conversation_id', convId).lt('expires_at', new Date().toISOString())
 
       const { data: existingMessages } = await supabase
-        .from('messages')
-        .select('*')
-        .eq('conversation_id', convId)
-        .eq('deleted', false)
-        .gt('expires_at', new Date().toISOString())
-        .order('created_at', { ascending: true })
+        .from('messages').select('*').eq('conversation_id', convId).eq('deleted', false)
+        .gt('expires_at', new Date().toISOString()).order('created_at', { ascending: true })
 
       const list = existingMessages || []
       if (list.length > 0) {
@@ -487,10 +451,7 @@ export default function ChatPage() {
         quiet_user_ids: patch.quiet_user_ids ?? quietUserIds,
         sealed_by: patch.sealed_by !== undefined ? patch.sealed_by : sealedBy,
       }, { onConflict: 'conversation_id' })
-
-      if (error) {
-        console.error("Save Settings Database Error:", error.message, error.details, error.hint)
-      }
+      if (error) console.error("Save Settings Database Error:", error.message, error.details, error.hint)
       return error
     } catch (err: any) {
       console.error("Save Settings Catch Error:", err)
@@ -514,10 +475,8 @@ export default function ChatPage() {
     setSavingSeal(true)
     const action = sealConfirm
     setSealConfirm(null)
-
     let next = [...sealUserIds]
     let nextSealedBy = sealedBy
-
     if (action === 'on') {
       if (!next.includes(user.id)) next.push(user.id)
       nextSealedBy = user.id
@@ -525,10 +484,8 @@ export default function ChatPage() {
       next = next.filter((id) => id !== user.id)
       if (sealedBy === user.id) nextSealedBy = null
     }
-
     const error = await saveSettings({ seal_user_ids: next, sealed_by: nextSealedBy })
     if (error) { alert("Error saving Seal: " + error.message); setSavingSeal(false); return }
-
     setSealUserIds(next)
     setSealedBy(nextSealedBy)
     setSavingSeal(false)
@@ -541,17 +498,14 @@ export default function ChatPage() {
     setSavingQuiet(true)
     const action = quietConfirm
     setQuietConfirm(null)
-
     let next = [...quietUserIds]
     if (action === 'on') {
       if (!next.includes(user.id)) next.push(user.id)
     } else {
       next = next.filter((id) => id !== user.id)
     }
-
     const error = await saveSettings({ quiet_user_ids: next })
     if (error) { alert("Error saving Quiet mode: " + error.message); setSavingQuiet(false); return }
-
     setQuietUserIds(next)
     setSavingQuiet(false)
   }
@@ -586,12 +540,10 @@ export default function ChatPage() {
   const sendMessage = async () => {
     if (!newMessage.trim() || !user || !conversationId || chatExpired || sealed) return
     const content = newMessage.trim()
-
     if (!sharedAesKey) {
       alert('Secure key is not ready yet. Both users need to open the app once, then reopen this chat.')
       return
     }
-
     setNewMessage('')
     if (textAreaRef.current) textAreaRef.current.style.height = 'auto'
 
@@ -613,7 +565,7 @@ export default function ChatPage() {
           method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token || ''}` },
           body: JSON.stringify({ conversation_id: conversationId }),
         })
-      } catch { /* non-blocking */ }
+      } catch {}
     }
 
     const expiresAt = await resolveExpiresAt(useShortExpiry)
@@ -633,7 +585,6 @@ export default function ChatPage() {
     const { error } = await supabase.from('messages').insert({
       conversation_id: conversationId, sender_id: user.id, content: stored, type: 'text', deleted: false, expires_at: expiresAt, is_encrypted: isEnc,
     })
-
     if (error) { alert(error.message); setNewMessage(content); return }
 
     if (ghostReply) {
@@ -654,12 +605,10 @@ export default function ChatPage() {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file || !user || !conversationId || chatExpired || sealed) return
-
     if (!sharedAesKey) {
       alert('Secure key is not ready for media. Both users need to open the app once, then reopen this chat.')
       return
     }
-
     const isVideo = file.type.startsWith('video/')
     const isImage = file.type.startsWith('image/')
     let type: 'image' | 'video' | 'file' = 'file'
@@ -668,7 +617,6 @@ export default function ChatPage() {
       else if (isImage) type = 'image'
       else { alert('Choose a photo or video'); return }
     }
-
     if (type === 'video' && videoCount >= 1) { alert('Video limit reached (1)'); return }
     if ((type === 'image' || type === 'file') && fileCount >= 4) { alert('File/photo limit reached (4)'); return }
 
@@ -677,28 +625,17 @@ export default function ChatPage() {
 
     const buf = await file.arrayBuffer()
     let enc: Uint8Array
-    try {
-      enc = await encryptBytes(conversationId, buf, sharedAesKey)
-    } catch (e: any) {
-      alert(e?.message || 'Media encryption failed.')
-      return
-    }
+    try { enc = await encryptBytes(conversationId, buf, sharedAesKey) }
+    catch (e: any) { alert(e?.message || 'Media encryption failed.'); return }
 
-    const copy = new Uint8Array(enc.byteLength)
-    copy.set(enc)
-    const uploadBody = new Blob([copy], { type: 'application/octet-stream' })
-
-    const { error: upErr } = await supabase.storage.from('chat-photos').upload(path, uploadBody, {
-      contentType: 'application/octet-stream', upsert: false,
-    })
-
+    const copy = new Uint8Array(enc.byteLength); copy.set(enc)
+    const { error: upErr } = await supabase.storage.from('chat-photos').upload(path, new Blob([copy], { type: 'application/octet-stream' }), { contentType: 'application/octet-stream', upsert: false })
     if (upErr) { alert(upErr.message); return }
-    const { data: { publicUrl } } = supabase.storage.from('chat-photos').getPublicUrl(path)
 
+    const { data: { publicUrl } } = supabase.storage.from('chat-photos').getPublicUrl(path)
     const { error } = await supabase.from('messages').insert({
       conversation_id: conversationId, sender_id: user.id, content: publicUrl, type, deleted: false, expires_at: expiresAt, is_encrypted: true,
     })
-
     if (error) alert(error.message)
 
     if (ghostReply) {
@@ -742,12 +679,9 @@ export default function ChatPage() {
   const confirmReportUser = async () => {
     if (!user || !targetUser || !reportType || reportReason.trim().length < 3) return
     const { data: { session } } = await supabase.auth.getSession()
-    const snapshot = messages.slice(-20).map((m) => ({
-      id: m.id, sender_id: m.sender_id, type: m.type, content: m.type === 'text' ? String(m.content || '').slice(0, 200) : `[${m.type}]`,
-    }))
     const res = await fetch('/api/report', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session?.access_token || ''}` },
-      body: JSON.stringify({ reported_id: targetUser.id, conversation_id: conversationId, reason: `[${reportType}] ${reportReason.trim()}`, message_id: reportMessageId, message_snapshot: snapshot }),
+      body: JSON.stringify({ reported_id: targetUser.id, conversation_id: conversationId, reason: `[${reportType}] ${reportReason.trim()}`, message_id: reportMessageId }),
     })
     const data = await res.json()
     if (data.error) alert(data.error)
@@ -997,7 +931,7 @@ export default function ChatPage() {
         <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
           <div className="bg-zinc-950 border border-zinc-700 rounded-2xl p-5 w-full max-w-sm">
             <h3 className="text-lg font-semibold mb-2">{sealConfirm === 'on' ? 'Turn Seal on?' : 'Turn Seal off?'}</h3>
-            <p className="text-sm text-zinc-400 mb-4">{sealConfirm === 'on' ? 'When this chat ends, the other person will not see “Start a new chat” on their side. They are not told that you used Seal.' : 'You stop using Seal for this chat.'}</p>
+            <p className="text-sm text-zinc-400 mb-4">{sealConfirm === 'on' ? 'When this chat ends, the other person will not see "Start a new chat" on their side. They are not told that you used Seal.' : 'You stop using Seal for this chat.'}</p>
             <div className="flex gap-2"><button onClick={() => setSealConfirm(null)} className="flex-1 bg-zinc-800 py-2.5 rounded-xl">Cancel</button><button onClick={confirmSealToggle} className="flex-1 bg-cyan-600 py-2.5 rounded-xl font-medium">Confirm</button></div>
           </div>
         </div>
