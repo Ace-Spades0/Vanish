@@ -1,3 +1,6 @@
+cd ~/vanish-app
+
+cat << 'EOF' > lib/keyStore.ts
 const DB_NAME = 'go-vanish-keys'
 const STORE = 'keys'
 const KEY_ID = 'vanish_priv_key'
@@ -89,3 +92,4 @@ export async function generateAndStoreKeyPair(): Promise<{
     publicKeyJwk: JSON.stringify(pubJwk),
   }
 }
+EOF
