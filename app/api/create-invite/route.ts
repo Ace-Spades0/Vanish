@@ -2,13 +2,17 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { rateLimit, clientKey } from '@/lib/rateLimit'
 
-function makeCode() {
-  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
-  let code = ''
-  for (let i = 0; i < 10; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)]
+const CODE_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789'
+const CODE_LEN = 10
+
+function makeCode(len = CODE_LEN): string {
+  const out: string[] = []
+  const max = 256 - (256 % CODE_CHARS.length) // 252, avoids modulo bias
+  while (out.length < len) {
+    const b = crypto.getRandomValues(new Uint8Array(1))[0]
+    if (b < max) out.push(CODE_CHARS[b % CODE_CHARS.length])
   }
-  return code
+  return out.join('')
 }
 
 export async function POST(req: Request) {
@@ -41,32 +45,39 @@ export async function POST(req: Request) {
       )
     }
 
-    const code = makeCode()
     const expires_at = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
 
-    const { data, error } = await supabase
-      .from('invites')
-      .insert({
-        code,
-        creator_id: user.id,
-        expires_at,
-      })
-      .select('code')
-      .maybeSingle()
+    let lastError: any = null
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const code = makeCode()
+      const { data, error } = await supabase
+        .from('invites')
+        .insert({
+          code,
+          creator_id: user.id,
+          expires_at,
+        })
+        .select('code')
+        .maybeSingle()
 
-    if (error) {
-      return NextResponse.json({ error: error.message }, { status: 500 })
+      if (!error) {
+        const finalCode = data?.code || code
+        return NextResponse.json({
+          success: true,
+          code: finalCode,
+          url: `/i/${finalCode}`,
+        })
+      }
+
+      lastError = error
+      // 23505 = unique_violation: retry with a fresh code
+      if ((error as any).code !== '23505') break
     }
 
-    return NextResponse.json({
-      success: true,
-      code: data?.code || code,
-      url: `/i/${data?.code || code}`,
-    })
+    console.error('[create-invite] failed:', lastError)
+    return NextResponse.json({ error: 'Could not create invite' }, { status: 500 })
   } catch (err: any) {
-    return NextResponse.json(
-      { error: err.message || 'Something went wrong' },
-      { status: 500 }
-    )
+    console.error('[create-invite] unexpected:', err)
+    return NextResponse.json({ error: 'Something went wrong' }, { status: 500 })
   }
 }

@@ -5,11 +5,17 @@ import { useRouter, useParams } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { emojiFromUsername } from '@/lib/groupEmojis'
 import {
-  encryptText, decryptText, looksEncrypted, encryptBytes, decryptBytes, generateSafetyCode
+  encryptText, decryptText, looksEncrypted, encryptBytes, decryptBytes,
+  generateSecretSafetyCode, importPrivateKey,
+  generateGroupKeyRaw, importGroupKey, wrapGroupKeyForRecipient,
+  unwrapGroupKeyWithPrivateKey, toBase64Url, fromBase64Url,
 } from '@/lib/e2ee'
 
 const REPORT_TYPES = ['Spam', 'Harassment', 'Threats', 'Scam / fraud', 'Sexual content', 'Hate / abuse', 'Other']
 const DURATION_OPTIONS = [{ minutes: 30, label: '30m' }, { minutes: 60, label: '1h' }, { minutes: 180, label: '3h' }, { minutes: 1440, label: '24h' }]
+
+const PROFILE_COLS =
+  'id, username, avatar_icon, bio, public_key, is_offline, is_permanent_username, username_claimed_at, status, suspended_until, created_at'
 
 function shortTag(username?: string | null) {
   const u = (username || '???').toString()
@@ -42,31 +48,60 @@ function guessMimeFromUrl(url: string): string {
   return 'image/jpeg'
 }
 
-async function mediaDisplayUrl(groupId: string, url: string): Promise<string> {
+async function resolveStorageFetchUrl(url: string): Promise<string> {
   if (!url) return url
+  const marker = '/chat-photos/'
+  let path = ''
+  if (url.includes(marker)) {
+    path = decodeURIComponent(url.slice(url.indexOf(marker) + marker.length).split('?')[0])
+  } else if (!url.startsWith('http')) {
+    path = url
+  }
+  if (!path) return url
+  const { data, error } = await supabase.storage
+    .from('chat-photos')
+    .createSignedUrl(path, 300)
+  return error || !data?.signedUrl ? url : data.signedUrl
+}
+
+async function mediaDisplayUrl(groupId: string, url: string, key?: CryptoKey): Promise<string> {
+  if (!url) return url
+  const fetchUrl = await resolveStorageFetchUrl(url)
   try {
-    const res = await fetch(url)
-    if (!res.ok) return url
+    const res = await fetch(fetchUrl)
+    if (!res.ok) return fetchUrl
     const buf = await res.arrayBuffer()
-    const plain = await decryptBytes(groupId, buf)
+    let plain: ArrayBuffer
+    try {
+      plain = await decryptBytes(groupId, buf, key)
+    } catch {
+      plain = await decryptBytes(groupId, buf)
+    }
     const bytes = new Uint8Array(plain)
     const copy = new Uint8Array(bytes.byteLength)
     copy.set(bytes)
     const mime = guessMimeFromUrl(url)
     const blob = new Blob([copy], { type: mime })
     return URL.createObjectURL(blob)
-  } catch { return url }
+  } catch { return fetchUrl }
 }
 
-async function decryptGroupRow(groupId: string, row: any) {
+async function decryptGroupRow(groupId: string, row: any, key?: CryptoKey) {
   if (!row) return row
-  let newRow = { ...row }
+  const newRow = { ...row }
   if (newRow.body && looksEncrypted(newRow.body)) {
-    try { newRow.body = await decryptText(groupId, newRow.body) } 
-    catch { newRow.body = '[Unable to decrypt]' }
+    try {
+      newRow.body = await decryptText(groupId, newRow.body, key)
+    } catch {
+      try {
+        newRow.body = await decryptText(groupId, newRow.body)
+      } catch {
+        newRow.body = '[Unable to decrypt]'
+      }
+    }
   }
   if (newRow.media_url) {
-    newRow.displayUrl = await mediaDisplayUrl(groupId, newRow.media_url)
+    newRow.displayUrl = await mediaDisplayUrl(groupId, newRow.media_url, key)
   }
   return newRow
 }
@@ -105,6 +140,8 @@ export default function GroupRoomPage() {
   const [editText, setEditText] = useState('')
   const [maxMembersEdit, setMaxMembersEdit] = useState(12)
   const [safetyCode, setSafetyCode] = useState('')
+  const [groupKey, setGroupKey] = useState<CryptoKey | undefined>(undefined)
+  const [groupKeyRaw, setGroupKeyRaw] = useState<Uint8Array | undefined>(undefined)
 
   const bottomRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -112,6 +149,7 @@ export default function GroupRoomPage() {
   const textRef = useRef<HTMLTextAreaElement>(null)
   const channelRef = useRef<any>(null)
   const groupRef = useRef<any>(null)
+  const groupKeyRef = useRef<CryptoKey | undefined>(undefined)
 
   const isAdmin = !!(user && group && user.id === group.admin_id)
   const unreadReports = memberReports.filter((r) => !readReportIds[r.id])
@@ -128,7 +166,6 @@ export default function GroupRoomPage() {
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
 
-  // ADDED: Visibility Blur
   useEffect(() => {
     const handleVisibilityChange = () => {
       const chatContainer = document.getElementById('chat-messages-container')
@@ -205,7 +242,11 @@ export default function GroupRoomPage() {
       if (!mounted) return
       setUser(user)
 
-      const { data: profile } = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle()
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select(PROFILE_COLS)
+        .eq('id', user.id)
+        .maybeSingle()
       if (!profile || !isActiveUsername(profile)) { await goLandingClearSession(); return }
       if (!mounted) return
       setMyProfile(profile)
@@ -217,22 +258,88 @@ export default function GroupRoomPage() {
       }
       setGroup(g)
       setMaxMembersEdit(Math.min(12, g.max_members || 12))
-      
-      // ADDED: Safety Code for Group
-      const code = await generateSafetyCode(groupId, groupId)
-      setSafetyCode(code)
 
       const { data: membership } = await supabase.from('vanish_group_members').select('user_id').eq('group_id', groupId).eq('user_id', user.id).maybeSingle()
       if (!membership) { if (!mounted) return; markRemovedByAdmin(); setLoading(false); return }
 
-      const { data: msgs } = await supabase.from('vanish_group_messages').select('*').eq('group_id', groupId).or('deleted.is.null,deleted.eq.false').order('created_at', { ascending: true }).limit(200)
-      
-      // ADDED: Decrypt Group Messages
+      // --- Group E2EE key resolution ---
+      let activeKey: CryptoKey | undefined = undefined
+      let activeRaw: Uint8Array | undefined = undefined
+      let privKey: CryptoKey | undefined = undefined
+      const privRaw = localStorage.getItem('vanish_priv_key')
+      if (privRaw) {
+        try { privKey = await importPrivateKey(JSON.parse(privRaw)) } catch {}
+      }
+
+      if (privKey) {
+        const { data: keyRow } = await supabase
+          .from('vanish_group_keys')
+          .select('wrapped_key')
+          .eq('group_id', groupId)
+          .eq('user_id', user.id)
+          .maybeSingle()
+        if (keyRow?.wrapped_key) {
+          try { activeRaw = await unwrapGroupKeyWithPrivateKey(keyRow.wrapped_key, privKey) } catch {}
+        }
+      }
+
+      if (!activeRaw && typeof window !== 'undefined') {
+        const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : ''
+        const hp = new URLSearchParams(hash)
+        const k = hp.get('k')
+        if (k) {
+          try {
+            activeRaw = fromBase64Url(k)
+            if (profile.public_key) {
+              const wrapped = await wrapGroupKeyForRecipient(activeRaw, profile.public_key)
+              await supabase.from('vanish_group_keys').upsert({
+                group_id: groupId,
+                user_id: user.id,
+                wrapped_key: wrapped,
+              }, { onConflict: 'group_id,user_id' })
+            }
+            window.history.replaceState(null, '', window.location.pathname + window.location.search)
+          } catch {}
+        }
+      }
+
+      if (!activeRaw && g.admin_id === user.id && profile.public_key) {
+        try {
+          activeRaw = generateGroupKeyRaw()
+          const wrapped = await wrapGroupKeyForRecipient(activeRaw, profile.public_key)
+          await supabase.from('vanish_group_keys').upsert({
+            group_id: groupId,
+            user_id: user.id,
+            wrapped_key: wrapped,
+          }, { onConflict: 'group_id,user_id' })
+        } catch {}
+      }
+
+      if (activeRaw) {
+        activeKey = await importGroupKey(activeRaw)
+        setGroupKeyRaw(activeRaw)
+        setGroupKey(activeKey)
+        groupKeyRef.current = activeKey
+        setSafetyCode(await generateSecretSafetyCode(activeRaw))
+      } else {
+        setSafetyCode('')
+      }
+
+      const { data: msgs } = await supabase
+        .from('vanish_group_messages')
+        .select('*')
+        .eq('group_id', groupId)
+        .or('deleted.is.null,deleted.eq.false')
+        .order('created_at', { ascending: true })
+        .limit(200)
+
       const list = msgs || []
-      const decryptedList = await Promise.all(list.map(m => decryptGroupRow(groupId, m)))
-      setMessages(decryptedList)
-      await refreshSenderProfiles(decryptedList)
-      setLoading(false)
+      const decryptedList = await Promise.all(list.map(m => decryptGroupRow(groupId, m, activeKey)))
+      if (mounted) {
+        setMessages(decryptedList)
+        await refreshSenderProfiles(decryptedList)
+        setLoading(false)
+      }
 
       const { data: { session } } = await supabase.auth.getSession()
       if (session) await loadMembers(session.access_token)
@@ -245,7 +352,7 @@ export default function GroupRoomPage() {
           async (payload) => {
             const row: any = payload.new
             if (!row || row.deleted) return
-            const dec = await decryptGroupRow(groupId, row)
+            const dec = await decryptGroupRow(groupId, row, groupKeyRef.current)
             setMessages((prev) => prev.some((m) => m.id === dec.id) ? prev : [...prev, dec])
             refreshSenderProfiles([dec])
           })
@@ -256,7 +363,7 @@ export default function GroupRoomPage() {
             if (row.deleted) {
               setMessages((prev) => prev.filter((m) => m.id !== row.id))
             } else {
-              const dec = await decryptGroupRow(groupId, row)
+              const dec = await decryptGroupRow(groupId, row, groupKeyRef.current)
               setMessages((prev) => prev.map((m) => (m.id === dec.id ? dec : m)))
             }
           })
@@ -325,14 +432,24 @@ export default function GroupRoomPage() {
 
   const sendText = async () => {
     if (!text.trim() || !user || sending || vanishedOpen || removedByAdmin) return
+    if (!groupKey) {
+      setError('Group key missing — reopen the invite link containing #k=...')
+      return
+    }
     setSending(true)
     const body = text.trim()
     setText('')
     if (textRef.current) textRef.current.style.height = 'auto'
 
-    // ADDED: Encrypt Group Text
     let stored = body
-    try { stored = await encryptText(groupId, body) } catch {}
+    try {
+      stored = await encryptText(groupId, body, groupKey)
+    } catch (e: any) {
+      setError(e?.message || 'Encryption failed')
+      setText(body)
+      setSending(false)
+      return
+    }
 
     const { data: inserted, error: insErr } = await supabase.from('vanish_group_messages').insert({
       group_id: groupId, sender_id: user.id, body: stored, type: 'text',
@@ -340,7 +457,7 @@ export default function GroupRoomPage() {
 
     if (insErr) setError(insErr.message)
     else if (inserted) {
-      const dec = await decryptGroupRow(groupId, inserted)
+      const dec = await decryptGroupRow(groupId, inserted, groupKey)
       setMessages((prev) => prev.some((m) => m.id === dec.id) ? prev : [...prev, dec])
     }
     setSending(false)
@@ -348,23 +465,31 @@ export default function GroupRoomPage() {
 
   const uploadMedia = async (file: File, kind: 'image' | 'video' | 'file') => {
     if (!user || !group || vanishedOpen || removedByAdmin) return
+    if (!groupKey) {
+      setError('Group key missing — reopen the invite link containing #k=...')
+      return
+    }
     setUploading(true)
     setError('')
     const path = `${groupId}/${user.id}/${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`
-    
-    // ADDED: Encrypt Group Media
-    let uploadBody: Blob = file
+
+    const buf = await file.arrayBuffer()
+    let enc: Uint8Array
     try {
-      const buf = await file.arrayBuffer()
-      const enc = await encryptBytes(groupId, buf)
-      const copy = new Uint8Array(enc.byteLength)
-      copy.set(enc)
-      uploadBody = new Blob([copy], { type: 'application/octet-stream' })
-    } catch {}
+      enc = await encryptBytes(groupId, buf, groupKey)
+    } catch (e: any) {
+      setError(e?.message || 'Media encryption failed')
+      setUploading(false)
+      return
+    }
+
+    const copy = new Uint8Array(enc.byteLength)
+    copy.set(enc)
+    const uploadBody = new Blob([copy], { type: 'application/octet-stream' })
 
     const { error: upErr } = await supabase.storage.from('chat-photos').upload(path, uploadBody, { contentType: 'application/octet-stream', upsert: false })
     if (upErr) { setError(upErr.message); setUploading(false); return }
-    
+
     const { data: pub } = supabase.storage.from('chat-photos').getPublicUrl(path)
     const { data: inserted, error: insErr } = await supabase.from('vanish_group_messages').insert({
       group_id: groupId, sender_id: user.id, body: kind === 'file' ? file.name : '', type: kind, media_url: pub?.publicUrl || '', media_path: path,
@@ -372,7 +497,7 @@ export default function GroupRoomPage() {
 
     if (insErr) setError(insErr.message)
     else if (inserted) {
-      const dec = await decryptGroupRow(groupId, inserted)
+      const dec = await decryptGroupRow(groupId, inserted, groupKey)
       setMessages((prev) => prev.some((m) => m.id === dec.id) ? prev : [...prev, dec])
     }
     setUploading(false)
@@ -399,7 +524,9 @@ export default function GroupRoomPage() {
     const code = data.code || data.inviteCode
     if (code) {
       const origin = typeof window !== 'undefined' ? window.location.origin : 'https://vanish-pearl.vercel.app'
-      setInviteLink(`${origin}/g/${code}`); setInfo('Link ready — copy it')
+      const frag = groupKeyRaw ? `#k=${toBase64Url(groupKeyRaw)}` : ''
+      setInviteLink(`${origin}/g/${code}${frag}`)
+      setInfo('Link ready — copy it')
     }
   }
 
@@ -471,11 +598,17 @@ export default function GroupRoomPage() {
 
   const saveEdit = async () => {
     if (!msgMenuId || !user || !editText.trim()) return
+    if (!groupKey) { setError('Group key missing'); return }
     const msg = messages.find((m) => m.id === msgMenuId)
     if (!msg || msg.sender_id !== user.id) return
 
     let stored = editText.trim()
-    try { stored = await encryptText(groupId, stored) } catch {}
+    try {
+      stored = await encryptText(groupId, stored, groupKey)
+    } catch (e: any) {
+      setError(e?.message || 'Encryption failed')
+      return
+    }
 
     const { error: upErr } = await supabase.from('vanish_group_messages').update({ body: stored, edited_at: new Date().toISOString() }).eq('id', msgMenuId).eq('sender_id', user.id)
     if (upErr) setError(upErr.message)
@@ -589,7 +722,6 @@ export default function GroupRoomPage() {
         {error && !vanishedOpen && <p className="text-xs text-red-400">{error}</p>}
       </div>
 
-      {/* ADDED: id="chat-messages-container" for Visibility Blur */}
       <div id="chat-messages-container" className="flex-1 overflow-y-auto p-4 space-y-4 transition-all duration-300">
         {messages.length === 0 ? (
           <p className="text-center text-zinc-500 text-sm py-16">No messages yet. This group will vanish.</p>
@@ -611,129 +743,4 @@ export default function GroupRoomPage() {
                     {m.type === 'video' && m.displayUrl && <video src={m.displayUrl} controls controlsList="nodownload noplaybackrate noremoteplayback" disablePictureInPicture className="max-w-[220px] max-h-[280px] rounded-xl" onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()} />}
                     {m.type === 'file' && <p className="text-sm">File (view in session only): {m.body || 'attachment'}</p>}
                     {(!m.type || m.type === 'text') && <p className="whitespace-pre-wrap break-words leading-relaxed">{m.body}</p>}
-                    <p className={`text-[10px] mt-1 ${mine ? 'text-cyan-100/70 text-right' : 'text-zinc-500'}`}>{m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}{m.edited_at ? ' · edited' : ''}</p>
-                  </button>
-                </div>
-                {mine && <div className="text-xl shrink-0 mt-6" title={uname || ''}>{icon}</div>}
-              </div>
-            )
-          })
-        )}
-        <div ref={bottomRef} />
-      </div>
-
-      {!vanishedOpen && (
-        <div className="shrink-0 border-t border-cyan-500/15 bg-black/70 backdrop-blur p-3">
-          <div className="flex gap-2 items-end">
-            <input ref={mediaRef} type="file" accept="image/*,video/*" className="hidden" onChange={onMediaPick} />
-            <input ref={fileRef} type="file" className="hidden" onChange={onFilePick} />
-            <button type="button" disabled={uploading} onClick={() => mediaRef.current?.click()} className="shrink-0 w-11 h-11 rounded-xl bg-zinc-900 border border-zinc-600 flex items-center justify-center text-lg">📷</button>
-            <button type="button" disabled={uploading} onClick={() => fileRef.current?.click()} className="shrink-0 w-11 h-11 rounded-xl bg-zinc-900 border border-zinc-600 flex items-center justify-center text-lg">📎</button>
-            <textarea ref={textRef} value={text} onChange={(e) => { setText(e.target.value); requestAnimationFrame(grow) }} placeholder="Message…" rows={1} className="flex-1 min-w-0 p-3 rounded-xl bg-zinc-900 border border-zinc-700 text-[15px] resize-none overflow-hidden focus:outline-none focus:border-cyan-400" style={{ maxHeight: 160 }} />
-            <button type="button" onClick={sendText} disabled={sending || uploading} className="shrink-0 bg-cyan-500 text-black font-medium px-4 h-11 rounded-xl disabled:opacity-50">Send</button>
-          </div>
-        </div>
-      )}
-
-      {vanishedOpen && (
-        <div className="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-zinc-950 border border-cyan-500/30 rounded-3xl p-6 text-center">
-            <p className="text-2xl font-semibold text-cyan-400 mb-2">This group has vanished</p>
-            <p className="text-sm text-zinc-400 mb-6">Everything in this group is gone. Invite links no longer work.</p>
-            <button type="button" onClick={() => router.replace('/home')} className="w-full bg-cyan-500 text-black font-semibold py-3 rounded-xl">Back to Home</button>
-          </div>
-        </div>
-      )}
-
-      {leaveModal && !vanishedOpen && (
-        <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-zinc-950 border border-zinc-700 rounded-2xl p-5">
-            <h3 className="text-lg font-semibold mb-2">{isAdmin ? 'End group and leave?' : 'Leave this group?'}</h3>
-            <p className="text-sm text-zinc-400 mb-4">{isAdmin ? 'You are admin. Leaving deletes this group everywhere for everyone. Invite links stop working.' : 'If you leave, you cannot join this group again with the invite link.'}</p>
-            <div className="flex gap-2">
-              <button type="button" onClick={() => setLeaveModal(false)} className="flex-1 bg-zinc-800 py-2.5 rounded-xl">Cancel</button>
-              <button type="button" onClick={confirmLeave} className="flex-1 bg-red-600 py-2.5 rounded-xl font-medium">{isAdmin ? 'End & leave' : 'Leave'}</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {msgMenuId && !vanishedOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-end sm:items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-zinc-900 border border-zinc-700 rounded-2xl p-4">
-            {messages.find((m) => m.id === msgMenuId)?.sender_id === user?.id && (
-              <>
-                {!editOpen ? <button type="button" className="w-full text-left py-3 border-b border-zinc-800" onClick={() => setEditOpen(true)}>Edit message</button> : <div className="py-2 border-b border-zinc-800"><textarea value={editText} onChange={(e) => setEditText(e.target.value)} rows={3} className="w-full p-2 mb-2 rounded-xl bg-zinc-950 border border-zinc-700 text-sm" /><button type="button" onClick={saveEdit} className="w-full bg-cyan-500 text-black font-medium py-2 rounded-xl mb-1">Save</button></div>}
-              </>
-            )}
-            <button type="button" className="w-full text-left py-3 border-b border-zinc-800 text-yellow-400" onClick={() => { setReportMessageId(msgMenuId); setModal('report-msg'); setMsgMenuId(null); setEditOpen(false) }}>Report this message</button>
-            <button type="button" className="w-full text-left py-3 text-zinc-400" onClick={() => { setMsgMenuId(null); setEditOpen(false) }}>Cancel</button>
-          </div>
-        </div>
-      )}
-
-      {showMembers && isAdmin && !vanishedOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-zinc-900 border border-zinc-700 rounded-2xl p-5 max-h-[75vh] overflow-y-auto">
-            <div className="flex justify-between mb-4"><p className="font-semibold text-base">Members</p><button type="button" onClick={() => setShowMembers(false)} className="text-sm text-zinc-400 hover:text-white transition">Close</button></div>
-            {memberReports.length > 0 && (
-              <div className="mb-4 space-y-2">
-                <p className="text-sm font-semibold text-red-400">Reports ({adminReportCount} unread / {memberReports.length})</p>
-                {memberReports.map((r) => {
-                  const reason = String(r.reason || '')
-                  const typeMatch = reason.match(/(Spam|Harassment|Threats|Scam \/ fraud|Sexual content|Hate \/ abuse|Other)/i)
-                  const typeLabel = typeMatch ? typeMatch[1] : 'Report'
-                  const msgPart = reason.includes('msg:') ? reason.split('msg:').slice(1).join('msg:').trim() : reason
-                  const mid = extractMessageIdFromReason(reason)
-                  const who = profilesById[r.reported_id]?.username || String(r.reported_id || '').slice(0, 8)
-                  const isRead = !!readReportIds[r.id]
-                  return (
-                    <div key={r.id} className={`rounded-xl border p-3 text-sm ${isRead ? 'border-zinc-700 bg-zinc-900/60 opacity-70' : 'border-red-500/40 bg-red-950/40'}`}>
-                      <p className="font-semibold text-red-300">{typeLabel}{isRead ? ' · read' : ''}</p>
-                      <p className="text-zinc-300 mt-1 break-words">{msgPart}</p>
-                      <p className="text-[11px] text-zinc-500 mt-1">About: {who}{r.created_at ? ` · ${new Date(r.created_at).toLocaleString()}` : ''}</p>
-                      <div className="mt-2 flex flex-wrap gap-2">
-                        {!isRead && <button type="button" onClick={() => adminMarkReportRead(r.id)} className="text-xs font-medium bg-zinc-700 hover:bg-zinc-600 px-3 py-1.5 rounded-lg">Mark read</button>}
-                        {mid && <button type="button" onClick={() => { adminRemoveMessage(mid); adminMarkReportRead(r.id) }} className="text-xs font-medium bg-red-700 hover:bg-red-600 px-3 py-1.5 rounded-lg">Remove message</button>}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-            <div className="space-y-2">
-              {members.map((m) => (
-                <div key={m.user_id} className="flex items-center justify-between py-2 border-b border-zinc-800">
-                  <span className="text-base font-semibold">{displayEmoji(m.user_id, m.username)} <span className="text-cyan-300">{m.username}</span>{m.user_id === group?.admin_id ? <span className="text-zinc-500 font-normal text-sm"> · Admin</span> : null}</span>
-                  {m.user_id !== group?.admin_id && <button type="button" onClick={() => removeMember(m.user_id)} className="text-xs text-red-400">Remove</button>}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {modal && !vanishedOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl p-5">
-            <h3 className="text-lg font-semibold mb-3">{modal === 'report-group' ? 'Report group' : 'Report message'}</h3>
-            <p className="text-xs text-zinc-400 mb-2">Send report to</p>
-            <div className="flex flex-col gap-2 mb-3">
-              <button type="button" onClick={() => setReportTo('platform')} className={`w-full py-2.5 rounded-xl text-sm font-medium ${reportTo === 'platform' ? 'bg-yellow-600' : 'bg-zinc-800'}`}>REPORT TO GO VANISH</button>
-              <button type="button" onClick={() => setReportTo('admin')} className={`w-full py-2.5 rounded-xl text-sm font-medium ${reportTo === 'admin' ? 'bg-yellow-600' : 'bg-zinc-800'}`}>REPORT TO ADMIN</button>
-              <button type="button" onClick={() => setReportTo('both')} className={`w-full py-2.5 rounded-xl text-sm font-medium ${reportTo === 'both' ? 'bg-yellow-600' : 'bg-zinc-800'}`}>REPORT TO BOTH ADMIN &amp; GO VANISH</button>
-            </div>
-            <div className="flex flex-wrap gap-2 mb-3">
-              {REPORT_TYPES.map((type) => <button key={type} type="button" onClick={() => setReportType(type)} className={`text-xs px-2.5 py-1.5 rounded-lg border ${reportType === type ? 'bg-yellow-600 border-yellow-500' : 'bg-zinc-800 border-zinc-700'}`}>{type}</button>)}
-            </div>
-            <textarea value={reportReason} onChange={(e) => setReportReason(e.target.value.slice(0, 400))} rows={3} placeholder="What happened?" className="w-full p-3 mb-2 rounded-xl bg-zinc-800 border border-zinc-700 text-sm" />
-            <div className="flex gap-2">
-              <button type="button" onClick={() => { setModal(null); setReportType(''); setReportReason(''); setReportMessageId(null); setReportTo('platform') }} className="flex-1 bg-zinc-700 py-2.5 rounded-xl">Cancel</button>
-              <button type="button" onClick={submitReport} className="flex-1 bg-yellow-600 py-2.5 rounded-xl font-medium">Submit</button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
+                    <p className={`text-[10px] mt-1 ${mine ? '

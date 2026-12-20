@@ -12,6 +12,9 @@ import {
 const REPORT_TYPES = ['Spam', 'Harassment', 'Threats', 'Scam / fraud', 'Sexual content', 'Hate / abuse', 'Other']
 const DURATION_OPTIONS = [{ minutes: 30, label: '30m' }, { minutes: 60, label: '1h' }, { minutes: 180, label: '3h' }]
 
+const PROFILE_COLS =
+  'id, username, avatar_icon, bio, public_key, is_offline, is_permanent_username, username_claimed_at, status, suspended_until, created_at'
+
 function isUsernameActive(profile: any) {
   if (!profile?.username) return false
   if (profile.is_permanent_username) return true
@@ -30,6 +33,22 @@ function asDurationMap(v: any): Record<string, number> {
   return out
 }
 
+async function resolveStorageFetchUrl(url: string): Promise<string> {
+  if (!url) return url
+  const marker = '/chat-photos/'
+  let path = ''
+  if (url.includes(marker)) {
+    path = decodeURIComponent(url.slice(url.indexOf(marker) + marker.length).split('?')[0])
+  } else if (!url.startsWith('http')) {
+    path = url
+  }
+  if (!path) return url
+  const { data, error } = await supabase.storage
+    .from('chat-photos')
+    .createSignedUrl(path, 300)
+  return error || !data?.signedUrl ? url : data.signedUrl
+}
+
 async function decryptMessageRow(convId: string, row: any, aesKey?: CryptoKey) {
   if (!row) return row
   if (row.type === 'text' && row.content) {
@@ -37,7 +56,14 @@ async function decryptMessageRow(convId: string, row: any, aesKey?: CryptoKey) {
     try {
       const plain = await decryptText(convId, row.content, aesKey)
       return { ...row, content: plain }
-    } catch { return { ...row, content: '[Unable to decrypt]' } }
+    } catch {
+      try {
+        const plainLegacy = await decryptText(convId, row.content)
+        return { ...row, content: plainLegacy }
+      } catch {
+        return { ...row, content: '[Unable to decrypt]' }
+      }
+    }
   }
   return row
 }
@@ -53,19 +79,26 @@ function guessMimeFromUrl(url: string): string {
   return 'image/jpeg'
 }
 async function mediaDisplayUrl(convId: string, url: string, isEnc: boolean, aesKey?: CryptoKey): Promise<string> {
-  if (!url || !isEnc) return url
+  if (!url) return url
+  const fetchUrl = await resolveStorageFetchUrl(url)
+  if (!isEnc) return fetchUrl
   try {
-    const res = await fetch(url)
-    if (!res.ok) return url
+    const res = await fetch(fetchUrl)
+    if (!res.ok) return fetchUrl
     const buf = await res.arrayBuffer()
-    const plain = await decryptBytes(convId, buf, aesKey)
+    let plain: ArrayBuffer
+    try {
+      plain = await decryptBytes(convId, buf, aesKey)
+    } catch {
+      plain = await decryptBytes(convId, buf)
+    }
     const bytes = new Uint8Array(plain)
     const copy = new Uint8Array(bytes.byteLength)
     copy.set(bytes)
     const mime = guessMimeFromUrl(url)
     const blob = new Blob([copy], { type: mime })
     return URL.createObjectURL(blob)
-  } catch { return url }
+  } catch { return fetchUrl }
 }
 
 export default function ChatPage() {
@@ -120,6 +153,8 @@ export default function ChatPage() {
   const channelRef = useRef<any>(null)
   const profileChannelRef = useRef<any>(null)
   const settingsChannelRef = useRef<any>(null)
+  const blocksChannelRef = useRef<any>(null)
+  const aesKeyRef = useRef<CryptoKey | undefined>(undefined)
   const hadMessagesRef = useRef(false)
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mediaInputRef = useRef<HTMLInputElement>(null)
@@ -197,8 +232,12 @@ export default function ChatPage() {
       if (!isMounted) return
       setUser(user)
 
-      const { data: myProfile, error: myError } = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle()
-      
+      const { data: myProfile, error: myError } = await supabase
+        .from('profiles')
+        .select(PROFILE_COLS)
+        .eq('id', user.id)
+        .maybeSingle()
+
       if (myError) {
         alert("Database Error: " + myError.message)
         setBlocked(true)
@@ -214,16 +253,23 @@ export default function ChatPage() {
       }
       if (!isUsernameActive(myProfile)) { router.push('/username'); return }
 
-      const { data: targetProfile, error: targetError } = await supabase.from('profiles').select('*').ilike('username', targetUsername).maybeSingle()
-      
-      if (targetError || !targetProfile || !isUsernameActive(targetProfile)) { 
+      const { data: targetProfile, error: targetError } = await supabase
+        .from('profiles')
+        .select(PROFILE_COLS)
+        .ilike('username', targetUsername)
+        .maybeSingle()
+
+      if (targetError || !targetProfile || !isUsernameActive(targetProfile)) {
         setBlocked(true)
         setLoading(false)
-        return 
+        return
       }
       setTargetUser(targetProfile)
 
-      const { data: blocks } = await supabase.from('blocks').select('id').or(`and(blocker_id.eq.${user.id},blocked_id.eq.${targetProfile.id}),and(blocker_id.eq.${targetProfile.id},blocked_id.eq.${user.id})`)
+      const { data: blocks } = await supabase
+        .from('blocks')
+        .select('id')
+        .or(`and(blocker_id.eq.${user.id},blocked_id.eq.${targetProfile.id}),and(blocker_id.eq.${targetProfile.id},blocked_id.eq.${user.id})`)
       if (blocks && blocks.length > 0) { setBlocked(true); setLoading(false); return }
 
       const convId = [myProfile.username, targetProfile.username].sort().join('_')
@@ -253,18 +299,25 @@ export default function ChatPage() {
           const pubKey = await importPublicKey(targetPubKey)
           aesKey = await deriveSharedKey(privKey, pubKey)
           setSharedAesKey(aesKey)
+          aesKeyRef.current = aesKey
           const code = await generateSafetyCode(myPubKey, targetPubKey)
           setSafetyCode(code)
         } catch (e) { console.warn("ECDH derivation failed", e) }
       } else if (!targetPubKey) {
-        const fallbackCode = await generateSafetyCode(convId, convId)
-        setSafetyCode(fallbackCode + ' (Legacy)')
+        // No fake legacy safety code derived from public convId
+        setSafetyCode('')
       }
 
-      const { data: settings } = await supabase.from('conversation_settings').select('*').eq('conversation_id', convId).maybeSingle()
+      const { data: settings } = await supabase
+        .from('conversation_settings')
+        .select('*')
+        .eq('conversation_id', convId)
+        .maybeSingle()
 
       let map = asDurationMap(settings?.duration_by_user)
-      if (Object.keys(map).length === 0 && settings?.duration_minutes && [30, 60, 180].includes(settings.duration_minutes)) map = { [user.id]: settings.duration_minutes }
+      if (Object.keys(map).length === 0 && settings?.duration_minutes && [30, 60, 180].includes(settings.duration_minutes)) {
+        map = { [user.id]: settings.duration_minutes }
+      }
       setDurationByUser(map)
 
       let seals = asIdList(settings?.seal_user_ids)
@@ -275,7 +328,13 @@ export default function ChatPage() {
 
       await supabase.from('messages').delete().eq('conversation_id', convId).lt('expires_at', new Date().toISOString())
 
-      const { data: existingMessages } = await supabase.from('messages').select('*').eq('conversation_id', convId).eq('deleted', false).gt('expires_at', new Date().toISOString()).order('created_at', { ascending: true })
+      const { data: existingMessages } = await supabase
+        .from('messages')
+        .select('*')
+        .eq('conversation_id', convId)
+        .eq('deleted', false)
+        .gt('expires_at', new Date().toISOString())
+        .order('created_at', { ascending: true })
 
       const list = existingMessages || []
       if (list.length > 0) {
@@ -284,12 +343,12 @@ export default function ChatPage() {
         const mins = Math.min(map[user.id] || 180, map[targetProfile.id] || 180)
         const endsAt = getConversationEnd(firstCreatedAt, mins)
         setChatEndsAt(endsAt)
-        
+
         if (new Date(endsAt).getTime() <= Date.now()) {
           await supabase.from('messages').update({ deleted: true }).eq('conversation_id', convId)
           setMessages([]); setChatExpired(true); setLoading(false); return
         }
-        
+
         hadMessagesRef.current = true
         const decrypted = await Promise.all(list.map((m) => decryptMessageRow(convId, m, aesKey)))
         if (isMounted) {
@@ -309,13 +368,14 @@ export default function ChatPage() {
       if (channelRef.current) supabase.removeChannel(channelRef.current)
       if (profileChannelRef.current) supabase.removeChannel(profileChannelRef.current)
       if (settingsChannelRef.current) supabase.removeChannel(settingsChannelRef.current)
+      if (blocksChannelRef.current) supabase.removeChannel(blocksChannelRef.current)
 
       const channel = supabase.channel(`chat-${convId}`)
       channel.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `conversation_id=eq.${convId}` },
         async (payload) => {
           if (payload.new.deleted || ghostArmedRef.current) return
           hadMessagesRef.current = true
-          const row = await decryptMessageRow(convId, payload.new, aesKey)
+          const row = await decryptMessageRow(convId, payload.new, aesKeyRef.current)
           setMessages((prev) => {
             if (prev.some((m) => m.id === row.id)) return prev
             if (prev.length === 0) setFirstMsgAt(row.created_at)
@@ -324,7 +384,7 @@ export default function ChatPage() {
             return next
           })
           if (row.type === 'image' || row.type === 'video' || row.type === 'file') {
-            const u = await mediaDisplayUrl(convId, row.content, !!row.is_encrypted, aesKey)
+            const u = await mediaDisplayUrl(convId, row.content, !!row.is_encrypted, aesKeyRef.current)
             setMediaUrls((prev) => ({ ...prev, [row.id]: u }))
           }
         })
@@ -340,48 +400,58 @@ export default function ChatPage() {
             })
             return
           }
-          const dec = await decryptMessageRow(convId, row, aesKey)
+          const dec = await decryptMessageRow(convId, row, aesKeyRef.current)
           setMessages((prev) => prev.map((m) => (m.id === dec.id ? { ...m, ...dec } : m)))
         })
       channel.subscribe()
       channelRef.current = channel
 
-      settingsChannelRef.current = supabase.channel(`settings-${convId}`).on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_settings', filter: `conversation_id=eq.${convId}` },
-        (payload) => {
-          const row = payload.new as any
-          if (!row) return
-          if (row.duration_by_user) setDurationByUser(asDurationMap(row.duration_by_user))
-          if (row.seal_user_ids) setSealUserIds(asIdList(row.seal_user_ids))
-          if (row.quiet_user_ids) setQuietUserIds(asIdList(row.quiet_user_ids))
-          if (row.sealed_by !== undefined) setSealedBy(row.sealed_by)
-        }).subscribe()
+      settingsChannelRef.current = supabase
+        .channel(`settings-${convId}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'conversation_settings', filter: `conversation_id=eq.${convId}` },
+          (payload) => {
+            const row = payload.new as any
+            if (!row) return
+            if (row.duration_by_user) setDurationByUser(asDurationMap(row.duration_by_user))
+            if (row.seal_user_ids) setSealUserIds(asIdList(row.seal_user_ids))
+            if (row.quiet_user_ids) setQuietUserIds(asIdList(row.quiet_user_ids))
+            if (row.sealed_by !== undefined) setSealedBy(row.sealed_by)
+          })
+        .subscribe()
 
-      supabase.channel(`chat-blocks-${convId}`).on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'blocks', filter: `blocked_id=eq.${user.id}` },
-        (payload) => {
-          const row = payload.new as any
-          if (row?.blocker_id === targetProfile.id) {
-            setBlocked(true); setMessages([]); setSealed(true); setChatExpired(true)
-          }
-        }).subscribe()
+      blocksChannelRef.current = supabase
+        .channel(`chat-blocks-${convId}`)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'blocks', filter: `blocked_id=eq.${user.id}` },
+          (payload) => {
+            const row = payload.new as any
+            if (row?.blocker_id === targetProfile.id) {
+              setBlocked(true); setMessages([]); setSealed(true); setChatExpired(true)
+            }
+          })
+        .subscribe()
 
-      profileChannelRef.current = supabase.channel(`chat-profile-${user.id}`).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${user.id}` },
-        async (payload) => {
-          const row = payload.new as any
-          if (row?.status === 'banned') { await supabase.auth.signOut(); router.push('/auth'); return }
-          if (row?.status === 'suspended') {
-            const until = row.suspended_until ? new Date(row.suspended_until).getTime() : null
-            if (!until || until > Date.now()) { router.push('/appeal') }
-          }
-        }).subscribe()
+      profileChannelRef.current = supabase
+        .channel(`chat-profile-${user.id}`)
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${user.id}` },
+          async (payload) => {
+            const row = payload.new as any
+            if (row?.status === 'banned') { await supabase.auth.signOut(); router.push('/auth'); return }
+            if (row?.status === 'suspended') {
+              const until = row.suspended_until ? new Date(row.suspended_until).getTime() : null
+              if (!until || until > Date.now()) { router.push('/appeal') }
+            }
+          })
+        .subscribe()
     }
-    
+
     init()
-    
+
     return () => {
       isMounted = false
       if (channelRef.current) supabase.removeChannel(channelRef.current)
       if (profileChannelRef.current) supabase.removeChannel(profileChannelRef.current)
       if (settingsChannelRef.current) supabase.removeChannel(settingsChannelRef.current)
+      if (blocksChannelRef.current) supabase.removeChannel(blocksChannelRef.current)
       if (longPressTimer.current) clearTimeout(longPressTimer.current)
       setMessages([])
       setMediaUrls({})
@@ -408,16 +478,16 @@ export default function ChatPage() {
   const saveSettings = async (patch: { seal_user_ids?: string[]; quiet_user_ids?: string[]; duration_by_user?: Record<string, number>; sealed_by?: string | null }) => {
     try {
       const { error } = await supabase.from('conversation_settings').upsert({
-        conversation_id: conversationId, 
+        conversation_id: conversationId,
         updated_at: new Date().toISOString(),
-        duration_minutes: myDuration, // Added in case it is a required column
+        duration_minutes: myDuration,
         expires_at: chatEndsAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
         duration_by_user: patch.duration_by_user ?? durationByUser,
         seal_user_ids: patch.seal_user_ids ?? sealUserIds,
         quiet_user_ids: patch.quiet_user_ids ?? quietUserIds,
         sealed_by: patch.sealed_by !== undefined ? patch.sealed_by : sealedBy,
       }, { onConflict: 'conversation_id' })
-      
+
       if (error) {
         console.error("Save Settings Database Error:", error.message, error.details, error.hint)
       }
@@ -438,15 +508,15 @@ export default function ChatPage() {
   }
 
   const requestSealToggle = () => { if (user && conversationId && !savingSeal) setSealConfirm(mySealOn ? 'off' : 'on') }
-  
+
   const confirmSealToggle = async () => {
     if (!user || !conversationId || !sealConfirm) return
-    setSavingSeal(true); 
-    const action = sealConfirm;
+    setSavingSeal(true)
+    const action = sealConfirm
     setSealConfirm(null)
-    
+
     let next = [...sealUserIds]
-    let nextSealedBy = sealedBy;
+    let nextSealedBy = sealedBy
 
     if (action === 'on') {
       if (!next.includes(user.id)) next.push(user.id)
@@ -458,31 +528,31 @@ export default function ChatPage() {
 
     const error = await saveSettings({ seal_user_ids: next, sealed_by: nextSealedBy })
     if (error) { alert("Error saving Seal: " + error.message); setSavingSeal(false); return }
-    
-    setSealUserIds(next); 
-    setSealedBy(nextSealedBy);
+
+    setSealUserIds(next)
+    setSealedBy(nextSealedBy)
     setSavingSeal(false)
   }
 
   const requestQuietToggle = () => { if (user && conversationId && !savingQuiet) setQuietConfirm(myQuietOn ? 'off' : 'on') }
-  
+
   const confirmQuietToggle = async () => {
     if (!user || !conversationId || !quietConfirm) return
-    setSavingQuiet(true); 
-    const action = quietConfirm;
+    setSavingQuiet(true)
+    const action = quietConfirm
     setQuietConfirm(null)
-    
+
     let next = [...quietUserIds]
-    if (action === 'on') { 
-      if (!next.includes(user.id)) next.push(user.id) 
-    } else { 
-      next = next.filter((id) => id !== user.id) 
+    if (action === 'on') {
+      if (!next.includes(user.id)) next.push(user.id)
+    } else {
+      next = next.filter((id) => id !== user.id)
     }
-    
+
     const error = await saveSettings({ quiet_user_ids: next })
     if (error) { alert("Error saving Quiet mode: " + error.message); setSavingQuiet(false); return }
-    
-    setQuietUserIds(next); 
+
+    setQuietUserIds(next)
     setSavingQuiet(false)
   }
 
@@ -516,6 +586,12 @@ export default function ChatPage() {
   const sendMessage = async () => {
     if (!newMessage.trim() || !user || !conversationId || chatExpired || sealed) return
     const content = newMessage.trim()
+
+    if (!sharedAesKey) {
+      alert('Secure key is not ready yet. Both users need to open the app once, then reopen this chat.')
+      return
+    }
+
     setNewMessage('')
     if (textAreaRef.current) textAreaRef.current.style.height = 'auto'
 
@@ -548,7 +624,11 @@ export default function ChatPage() {
     try {
       stored = await encryptText(conversationId, content, sharedAesKey)
       isEnc = true
-    } catch { stored = content; isEnc = false }
+    } catch (e: any) {
+      alert(e?.message || 'Encryption failed. Message not sent.')
+      setNewMessage(content)
+      return
+    }
 
     const { error } = await supabase.from('messages').insert({
       conversation_id: conversationId, sender_id: user.id, content: stored, type: 'text', deleted: false, expires_at: expiresAt, is_encrypted: isEnc,
@@ -575,6 +655,11 @@ export default function ChatPage() {
     e.target.value = ''
     if (!file || !user || !conversationId || chatExpired || sealed) return
 
+    if (!sharedAesKey) {
+      alert('Secure key is not ready for media. Both users need to open the app once, then reopen this chat.')
+      return
+    }
+
     const isVideo = file.type.startsWith('video/')
     const isImage = file.type.startsWith('image/')
     let type: 'image' | 'video' | 'file' = 'file'
@@ -590,26 +675,28 @@ export default function ChatPage() {
     const expiresAt = await resolveExpiresAt(warningLevel >= 2)
     const path = `${conversationId}/${Date.now()}-${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`
 
-    let uploadBody: Blob = file
-    let isEnc = false
+    const buf = await file.arrayBuffer()
+    let enc: Uint8Array
     try {
-      const buf = await file.arrayBuffer()
-      const enc = await encryptBytes(conversationId, buf, sharedAesKey)
-      const copy = new Uint8Array(enc.byteLength)
-      copy.set(enc)
-      uploadBody = new Blob([copy], { type: 'application/octet-stream' })
-      isEnc = true
-    } catch { uploadBody = file; isEnc = false }
+      enc = await encryptBytes(conversationId, buf, sharedAesKey)
+    } catch (e: any) {
+      alert(e?.message || 'Media encryption failed.')
+      return
+    }
+
+    const copy = new Uint8Array(enc.byteLength)
+    copy.set(enc)
+    const uploadBody = new Blob([copy], { type: 'application/octet-stream' })
 
     const { error: upErr } = await supabase.storage.from('chat-photos').upload(path, uploadBody, {
-      contentType: isEnc ? 'application/octet-stream' : file.type || 'application/octet-stream', upsert: false,
+      contentType: 'application/octet-stream', upsert: false,
     })
 
     if (upErr) { alert(upErr.message); return }
     const { data: { publicUrl } } = supabase.storage.from('chat-photos').getPublicUrl(path)
 
     const { error } = await supabase.from('messages').insert({
-      conversation_id: conversationId, sender_id: user.id, content: publicUrl, type, deleted: false, expires_at: expiresAt, is_encrypted: isEnc,
+      conversation_id: conversationId, sender_id: user.id, content: publicUrl, type, deleted: false, expires_at: expiresAt, is_encrypted: true,
     })
 
     if (error) alert(error.message)
@@ -674,8 +761,16 @@ export default function ChatPage() {
 
   const saveEditMessage = async () => {
     if (!activeMsg || activeMsg.type !== 'text' || !editText.trim()) return
-    let stored = editText.trim(); let isEnc = false
-    try { stored = await encryptText(conversationId, editText.trim(), sharedAesKey); isEnc = true } catch { stored = editText.trim() }
+    if (!sharedAesKey) { alert('Secure key is not ready.'); return }
+    let stored = editText.trim()
+    let isEnc = false
+    try {
+      stored = await encryptText(conversationId, editText.trim(), sharedAesKey)
+      isEnc = true
+    } catch (e: any) {
+      alert(e?.message || 'Encryption failed')
+      return
+    }
     await supabase.from('messages').update({ content: stored, is_encrypted: isEnc }).eq('id', activeMsg.id)
     setMsgMenu(null); setActiveMsg(null)
   }
@@ -874,8 +969,8 @@ export default function ChatPage() {
             <p className="text-sm text-zinc-400 mb-4">After your next message is sent: you go offline (others cannot find you in Search until you turn Offline off in Profile), this chat vanishes for both of you in realtime, and they will not see Start a new chat.</p>
             <div className="flex gap-2">
               <button onClick={() => setModal(null)} className="flex-1 bg-zinc-800 py-2.5 rounded-xl">Cancel</button>
-              <button 
-                onClick={() => { setGhostReply(!ghostReply); setModal(null) }} 
+              <button
+                onClick={() => { setGhostReply(!ghostReply); setModal(null) }}
                 className={`flex-1 py-2.5 rounded-xl font-medium ${ghostReply ? 'bg-red-600 hover:bg-red-500' : 'bg-emerald-600 hover:bg-emerald-500'}`}
               >
                 {ghostReply ? 'Disable Ghost' : 'Enable Ghost'}

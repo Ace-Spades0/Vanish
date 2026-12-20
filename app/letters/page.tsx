@@ -3,8 +3,11 @@
 import { useEffect, useState, useRef } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
-// ADDED: Import encryption functions
-import { encryptText, decryptText, looksEncrypted } from '@/lib/e2ee'
+import {
+  encryptText, decryptText, looksEncrypted,
+  importPrivateKey, importPublicKey, deriveSharedKey,
+  generateKeyPair, exportPublicKey, exportPrivateKey,
+} from '@/lib/e2ee'
 
 const VIEW_OPTIONS = [
   { s: 5, label: '5s' },
@@ -33,6 +36,43 @@ function autoViewSeconds(text: string) {
   if (n <= 40) return 5
   if (n <= 120) return 8
   return 10
+}
+
+async function ensureMyKeys(userId: string) {
+  let privJwkStr = localStorage.getItem('vanish_priv_key')
+  let privKey: CryptoKey | undefined
+  let pubKeyStr: string | undefined
+
+  const { data: me } = await supabase
+    .from('profiles')
+    .select('public_key')
+    .eq('id', userId)
+    .maybeSingle()
+  pubKeyStr = me?.public_key || undefined
+
+  if (!privJwkStr || !pubKeyStr) {
+    try {
+      const pair = await generateKeyPair()
+      const expPub = await exportPublicKey(pair.publicKey)
+      const expPriv = await exportPrivateKey(pair.privateKey)
+      localStorage.setItem('vanish_priv_key', JSON.stringify(expPriv))
+      await supabase.from('profiles').update({ public_key: expPub }).eq('id', userId)
+      pubKeyStr = expPub
+      privJwkStr = JSON.stringify(expPriv)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (privJwkStr) {
+    try {
+      privKey = await importPrivateKey(JSON.parse(privJwkStr))
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { privKey, pubKeyStr }
 }
 
 export default function LettersPage() {
@@ -93,6 +133,7 @@ export default function LettersPage() {
         }
       }
       setUser(user)
+      await ensureMyKeys(user.id)
       await loadInbox(user.id)
 
       const ch = supabase
@@ -161,39 +202,36 @@ export default function LettersPage() {
   const resolveTarget = async (input: string) => {
     const trimmed = input.trim()
     if (!trimmed) return { error: 'Enter a username or vanish link' }
+
     if (trimmed.includes('/i/')) {
       const code = extractInviteCode(trimmed)
-      const { data: invite } = await supabase
-        .from('invites')
-        .select('creator_id')
-        .eq('code', code)
-        .maybeSingle()
-      if (!invite) return { error: 'Vanish link not found' }
+      const { data: rows } = await supabase.rpc('resolve_invite', { p_code: code })
+      const invite = Array.isArray(rows) ? rows[0] : rows
+      if (!invite?.creator_id) return { error: 'Vanish link not found' }
       const { data: creator } = await supabase
         .from('profiles')
-        .select('id, username, is_offline')
+        .select('id, username, is_offline, public_key')
         .eq('id', invite.creator_id)
         .maybeSingle()
       if (!creator) return { error: 'User not available' }
       return { target: creator }
     }
+
     const { data: byName } = await supabase
       .from('profiles')
-      .select('id, username, is_offline')
+      .select('id, username, is_offline, public_key')
       .ilike('username', trimmed)
       .maybeSingle()
     if (byName) return { target: byName }
+
     const code = extractInviteCode(trimmed)
     if (code.length >= 6) {
-      const { data: invite } = await supabase
-        .from('invites')
-        .select('creator_id')
-        .eq('code', code)
-        .maybeSingle()
-      if (invite) {
+      const { data: rows } = await supabase.rpc('resolve_invite', { p_code: code })
+      const invite = Array.isArray(rows) ? rows[0] : rows
+      if (invite?.creator_id) {
         const { data: creator } = await supabase
           .from('profiles')
-          .select('id, username, is_offline')
+          .select('id, username, is_offline, public_key')
           .eq('id', invite.creator_id)
           .maybeSingle()
         if (creator) return { target: creator }
@@ -250,12 +288,24 @@ export default function LettersPage() {
       return
     }
 
-    // NEW: Encrypt the letter body before sending to database
+    if (!target.public_key) {
+      setMessage('Recipient has not opened the app yet to set up encryption keys.')
+      return
+    }
+
+    const { privKey: myPriv } = await ensureMyKeys(user.id)
+    if (!myPriv) {
+      setMessage('Your encryption key is missing. Reopen the app and try again.')
+      return
+    }
+
     const convId = [user.id, target.id].sort().join('_')
-    let encryptedBody = body.trim()
+    let encryptedBody = ''
     try {
-      encryptedBody = await encryptText(convId, body.trim())
-    } catch (err) {
+      const theirPub = await importPublicKey(target.public_key)
+      const sharedKey = await deriveSharedKey(myPriv, theirPub)
+      encryptedBody = await encryptText(convId, body.trim(), sharedKey)
+    } catch {
       setMessage('Failed to encrypt letter securely')
       return
     }
@@ -265,14 +315,14 @@ export default function LettersPage() {
       from_id: user.id,
       to_username: target.username,
       to_id: target.id,
-      body: encryptedBody, // Send encrypted payload
+      body: encryptedBody,
       expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       view_seconds: secs,
     }
     let { error } = await supabase.from('letters').insert(row)
     if (error && String(error.message || '').includes('view_seconds')) {
       delete row.view_seconds
-      row.body = `[[view:${secs}]]\n` + encryptedBody // Keep view timer but encrypt content
+      row.body = `[[view:${secs}]]\n` + encryptedBody
       const retry = await supabase.from('letters').insert(row)
       error = retry.error
     }
@@ -313,21 +363,49 @@ export default function LettersPage() {
     const letter = openSafety
     setOpenSafety(null)
     if (!letter || !user) return
-    
+
     setVanishedLetter(false)
-    
-    // NEW: Decrypt the letter body locally before displaying
-    let plainBody = letter.body
-    if (looksEncrypted(letter.body)) {
+
+    // Strip optional timer tag BEFORE checking ciphertext prefix
+    let rawBody = String(letter.body || '')
+    if (/^\[\[view:\d+\]\]\n?/.test(rawBody)) {
+      rawBody = rawBody.replace(/^\[\[view:\d+\]\]\n?/, '')
+    }
+
+    let plainBody = rawBody
+    if (looksEncrypted(rawBody)) {
       try {
         const convId = [letter.from_id, user.id].sort().join('_')
-        plainBody = await decryptText(convId, letter.body)
+        const { privKey: myPriv } = await ensureMyKeys(user.id)
+        const { data: senderProfile } = await supabase
+          .from('profiles')
+          .select('id, username, public_key')
+          .eq('id', letter.from_id)
+          .maybeSingle()
+
+        let decrypted = false
+        if (myPriv && senderProfile?.public_key) {
+          try {
+            const senderPub = await importPublicKey(senderProfile.public_key)
+            const sharedKey = await deriveSharedKey(myPriv, senderPub)
+            plainBody = await decryptText(convId, rawBody, sharedKey)
+            decrypted = true
+          } catch {
+            /* fall back to legacy */
+          }
+        }
+        if (!decrypted) {
+          try {
+            plainBody = await decryptText(convId, rawBody)
+          } catch {
+            plainBody = '[Unable to decrypt message securely]'
+          }
+        }
       } catch {
         plainBody = '[Unable to decrypt message securely]'
       }
     }
-    
-    // Strip view timer tag if present
+
     plainBody = plainBody.replace(/^\[\[view:\d+\]\]\n?/, '')
 
     setReading({ ...letter, body: plainBody })
