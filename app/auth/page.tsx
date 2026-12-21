@@ -6,16 +6,7 @@ import Image from 'next/image'
 import { supabase } from '@/lib/supabase'
 import { Turnstile } from '@marsidev/react-turnstile'
 import { getLang, setLang, translations, type Lang } from '@/lib/i18n'
-import { takeReturnTo } from '@/lib/returnTo' // ADDED
-
-function randomCode() {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
-  let s = ''
-  for (let i = 0; i < 6; i++) {
-    s += chars[Math.floor(Math.random() * chars.length)]
-  }
-  return s
-}
+import { takeReturnTo } from '@/lib/returnTo'
 
 export default function AuthPage() {
   const [message, setMessage] = useState('')
@@ -35,10 +26,10 @@ export default function AuthPage() {
       if (user) {
         const { data: profile } = await supabase
           .from('profiles')
-          .select('username, username_claimed_at, is_permanent_username, status')
+          .select('username, username_claimed_at, status')
           .eq('id', user.id)
           .maybeSingle()
-        
+
         if (profile?.status === 'banned') {
           await supabase.auth.signOut()
           setChecking(false)
@@ -48,16 +39,11 @@ export default function AuthPage() {
           router.push('/appeal')
           return
         }
-        if (profile?.is_permanent_username && profile.username) {
-          const ret = takeReturnTo()
-          router.push(ret || '/home') // FIXED
-          return
-        }
         if (profile?.username && profile.username_claimed_at) {
           const hours = (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000
           if (hours < 24) {
             const ret = takeReturnTo()
-            router.push(ret || '/home') // FIXED
+            router.push(ret || '/home')
             return
           }
         }
@@ -72,28 +58,22 @@ export default function AuthPage() {
     setLangState(l)
   }
 
-  const assignUniqueUsername = async (userId: string) => {
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const code = randomCode()
-      if (code === 'LESTAT') continue
-      const { data: existing } = await supabase
-        .from('profiles')
-        .select('id')
-        .eq('username', code)
-        .maybeSingle()
-      if (existing && existing.id !== userId) continue
-
-      const { error } = await supabase.from('profiles').upsert({
-        id: userId,
-        username: code,
-        username_claimed_at: new Date().toISOString(),
-        is_permanent_username: false,
-        is_offline: false,
-        status: 'active',
-      })
-      if (!error) return code
+  const assignUsernameViaApi = async () => {
+    const { data: { session } } = await supabase.auth.getSession()
+    if (!session?.access_token) throw new Error('No active session')
+    const res = await fetch('/api/claim-username', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({ auto: true }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || !data?.username) {
+      throw new Error(data?.error || 'Could not assign a free name. Try again.')
     }
-    throw new Error('Could not assign a free name. Try again.')
+    return data.username as string
   }
 
   const handleGetStarted = async () => {
@@ -137,7 +117,7 @@ export default function AuthPage() {
 
       const { data: existing } = await supabase
         .from('profiles')
-        .select('username, username_claimed_at, is_permanent_username, status')
+        .select('username, username_claimed_at, status')
         .eq('id', user.id)
         .maybeSingle()
 
@@ -155,19 +135,18 @@ export default function AuthPage() {
 
       let name = existing?.username || ''
       const stillValid =
-        existing?.is_permanent_username ||
-        (existing?.username_claimed_at &&
-          (Date.now() - new Date(existing.username_claimed_at).getTime()) / 3600000 < 24)
+        existing?.username_claimed_at &&
+        (Date.now() - new Date(existing.username_claimed_at).getTime()) / 3600000 < 24
 
       if (!name || !stillValid) {
-        name = await assignUniqueUsername(user.id)
+        name = await assignUsernameViaApi()
       }
 
       setAssignedName(name)
       setMessage('Your temporary name is ready.')
       setTimeout(() => {
         const ret = takeReturnTo()
-        router.push(ret || '/home') // FIXED
+        router.push(ret || '/home')
       }, 900)
     } catch (e: any) {
       setMessage(e?.message || 'Something went wrong')
