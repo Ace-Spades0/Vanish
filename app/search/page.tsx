@@ -5,24 +5,9 @@ import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { getLang, setLang, translations, type Lang } from '@/lib/i18n'
 
-const ADMIN_ID = 'a78d8a8e-de03-4159-a3c2-b5788e7cf5b7'
-
-function isUsernameActive(profile: {
-  id?: string | null
-  username?: string | null
-  username_claimed_at?: string | null
-  is_permanent_username?: boolean | null
-}) {
-  if (!profile?.username) return false
-  if (profile.is_permanent_username === true) return true
-  if (profile.id === ADMIN_ID || profile.username.toLowerCase() === 'lestat') {
-    return true
-  }
-  if (!profile.username_claimed_at) return false
-  const hoursPassed =
-    (Date.now() - new Date(profile.username_claimed_at).getTime()) /
-    (1000 * 60 * 60)
-  return hoursPassed < 24
+function isUsernameActive(profile: { username?: string | null; username_claimed_at?: string | null }) {
+  if (!profile?.username || !profile.username_claimed_at) return false
+  return (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000 < 24
 }
 
 export default function SearchPage() {
@@ -85,9 +70,7 @@ export default function SearchPage() {
   useEffect(() => {
     setLangState(getLang())
     const checkUser = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
+      const { data: { user } } = await supabase.auth.getUser()
       if (!user) {
         await supabase.auth.signOut()
         router.replace('/')
@@ -96,16 +79,14 @@ export default function SearchPage() {
       setCurrentUser(user)
       const { data: profile } = await supabase
         .from('profiles')
-        .select(
-          'id, username, username_claimed_at, is_permanent_username, status'
-        )
+        .select('id, username, username_claimed_at, status')
         .eq('id', user.id)
         .maybeSingle()
       if (profile?.status === 'banned' || profile?.status === 'suspended') {
         router.replace('/appeal')
         return
       }
-      if (!isUsernameActive({ ...profile, id: user.id })) {
+      if (!isUsernameActive(profile || {})) {
         await supabase.auth.signOut()
         router.replace('/')
         return
@@ -125,18 +106,14 @@ export default function SearchPage() {
     setResult(null)
     setLoading(true)
     if (!searchText.trim()) {
-      setMessage(
-        lang === 'sw' ? 'Weka jina la mtumiaji' : 'Please enter a username'
-      )
+      setMessage(lang === 'sw' ? 'Weka jina la mtumiaji' : 'Please enter a username')
       setLoading(false)
       return
     }
     const q = searchText.trim().toLowerCase()
     const { data: profile } = await supabase
       .from('profiles')
-      .select(
-        'id, username, bio, avatar_icon, is_offline, username_claimed_at, is_permanent_username, status'
-      )
+      .select('id, username, bio, avatar_icon, is_offline, username_claimed_at, status')
       .ilike('username', q)
       .maybeSingle()
     if (!profile || !isUsernameActive(profile)) {
@@ -145,39 +122,27 @@ export default function SearchPage() {
       return
     }
     if (profile.id === currentUser?.id) {
-      setMessage(
-        lang === 'sw'
-          ? 'Huwezi kujichagua mwenyewe'
-          : 'You cannot chat with yourself'
-      )
+      setMessage(lang === 'sw' ? 'Huwezi kujichagua mwenyewe' : 'You cannot chat with yourself')
       setLoading(false)
       return
     }
     if (profile.is_offline) {
-      setMessage(
-        lang === 'sw' ? 'Mtumiaji yuko nje ya mtandao' : 'User is offline'
-      )
+      setMessage(lang === 'sw' ? 'Mtumiaji yuko nje ya mtandao' : 'User is offline')
       setLoading(false)
       return
     }
     if (profile.status === 'banned' || profile.status === 'suspended') {
-      setMessage(
-        lang === 'sw' ? 'Mtumiaji haipatikani' : 'User not available'
-      )
+      setMessage(lang === 'sw' ? 'Mtumiaji haipatikani' : 'User not available')
       setLoading(false)
       return
     }
     const { data: blocked } = await supabase
       .from('blocks')
       .select('id')
-      .or(
-        `and(blocker_id.eq.${currentUser.id},blocked_id.eq.${profile.id}),and(blocker_id.eq.${profile.id},blocked_id.eq.${currentUser.id})`
-      )
+      .or(`and(blocker_id.eq.${currentUser.id},blocked_id.eq.${profile.id}),and(blocker_id.eq.${profile.id},blocked_id.eq.${currentUser.id})`)
       .maybeSingle()
     if (blocked) {
-      setMessage(
-        lang === 'sw' ? 'Mtumiaji haipatikani' : 'User not available'
-      )
+      setMessage(lang === 'sw' ? 'Mtumiaji haipatikani' : 'User not available')
       setLoading(false)
       return
     }
@@ -215,18 +180,8 @@ export default function SearchPage() {
             {copy.back}
           </button>
           <div className="flex gap-2 text-xs">
-            <button
-              onClick={() => changeLang('en')}
-              className={lang === 'en' ? 'text-cyan-400' : 'text-zinc-500'}
-            >
-              EN
-            </button>
-            <button
-              onClick={() => changeLang('sw')}
-              className={lang === 'sw' ? 'text-cyan-400' : 'text-zinc-500'}
-            >
-              SW
-            </button>
+            <button onClick={() => changeLang('en')} className={lang === 'en' ? 'text-cyan-400' : 'text-zinc-500'}>EN</button>
+            <button onClick={() => changeLang('sw')} className={lang === 'sw' ? 'text-cyan-400' : 'text-zinc-500'}>SW</button>
           </div>
         </div>
 
@@ -238,9 +193,7 @@ export default function SearchPage() {
           onClick={() => router.push('/groups/new')}
           className="w-full mb-6 p-4 rounded-2xl bg-zinc-900 border border-cyan-700/50 hover:border-cyan-500 transition text-left"
         >
-          <p className="text-cyan-400 font-semibold text-base">
-            {copy.groupBtn}
-          </p>
+          <p className="text-cyan-400 font-semibold text-base">{copy.groupBtn}</p>
           <p className="text-zinc-500 text-xs mt-1">{copy.groupHelp}</p>
         </button>
 
@@ -269,22 +222,14 @@ export default function SearchPage() {
           {loading ? copy.searching : copy.search}
         </button>
 
-        {message && (
-          <p className="mt-5 text-center text-sm text-red-400">{message}</p>
-        )}
+        {message && <p className="mt-5 text-center text-sm text-red-400">{message}</p>}
 
         {result && (
           <div className="mt-6 p-5 bg-zinc-900 rounded-2xl text-center border border-zinc-800">
             <div className="text-3xl mb-2">{result.avatar_icon || '🎭'}</div>
             <p className="text-zinc-400 text-sm mb-1">{copy.foundUser}</p>
-            <p className="text-cyan-400 text-xl font-medium mb-1">
-              {result.username}
-            </p>
-            {result.bio ? (
-              <p className="text-zinc-400 text-sm mb-4">{result.bio}</p>
-            ) : (
-              <div className="mb-4" />
-            )}
+            <p className="text-cyan-400 text-xl font-medium mb-1">{result.username}</p>
+            {result.bio ? <p className="text-zinc-400 text-sm mb-4">{result.bio}</p> : <div className="mb-4" />}
             <button
               onClick={openSafety}
               className="w-full bg-zinc-700 hover:bg-zinc-600 text-white py-2.5 rounded-xl transition"
@@ -298,9 +243,7 @@ export default function SearchPage() {
       {showSafety && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-3xl p-6 shadow-2xl">
-            <h2 className="text-xl font-semibold text-white mb-3">
-              {copy.beforeTitle}
-            </h2>
+            <h2 className="text-xl font-semibold text-white mb-3">{copy.beforeTitle}</h2>
             <ul className="text-sm text-zinc-300 space-y-2 mb-4 list-disc pl-5">
               <li>{copy.safety1}</li>
               <li>{copy.safety2}</li>
@@ -311,16 +254,10 @@ export default function SearchPage() {
               {copy.caps}
             </p>
             <div className="flex gap-2">
-              <button
-                onClick={() => setShowSafety(false)}
-                className="flex-1 bg-zinc-700 hover:bg-zinc-600 py-3 rounded-xl"
-              >
+              <button onClick={() => setShowSafety(false)} className="flex-1 bg-zinc-700 hover:bg-zinc-600 py-3 rounded-xl">
                 {copy.cancel}
               </button>
-              <button
-                onClick={confirmStartChat}
-                className="flex-1 bg-cyan-500 hover:bg-cyan-400 text-black font-medium py-3 rounded-xl"
-              >
+              <button onClick={confirmStartChat} className="flex-1 bg-cyan-500 hover:bg-cyan-400 text-black font-medium py-3 rounded-xl">
                 {copy.understand}
               </button>
             </div>

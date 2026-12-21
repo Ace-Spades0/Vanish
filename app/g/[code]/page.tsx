@@ -5,6 +5,11 @@ import { useParams, useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { saveReturnTo, takeReturnTo } from '@/lib/returnTo'
 
+function isUsernameActive(profile: { username?: string | null; username_claimed_at?: string | null }) {
+  if (!profile?.username || !profile.username_claimed_at) return false
+  return (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000 < 24
+}
+
 export default function GroupInvitePage() {
   const params = useParams()
   const router = useRouter()
@@ -17,19 +22,14 @@ export default function GroupInvitePage() {
   const [ready, setReady] = useState(false)
 
   useEffect(() => {
-    if (codeParam) {
-      saveReturnTo(`/g/${codeParam}`)
-    }
+    if (codeParam) saveReturnTo(`/g/${codeParam}`)
   }, [codeParam])
 
   useEffect(() => {
     const init = async () => {
-      if (codeParam) {
-        saveReturnTo(`/g/${codeParam}`)
-      }
+      if (codeParam) saveReturnTo(`/g/${codeParam}`)
 
       const { data: { user } } = await supabase.auth.getUser()
-
       if (!user) {
         router.push('/auth')
         return
@@ -37,77 +37,22 @@ export default function GroupInvitePage() {
 
       const { data: profile } = await supabase
         .from('profiles')
-        .select('username, username_claimed_at, is_permanent_username')
+        .select('id, username, username_claimed_at, status')
         .eq('id', user.id)
         .maybeSingle()
 
-      const hasName = !!profile?.username
-      let active = !!profile?.is_permanent_username
-      if (hasName && profile?.username_claimed_at && !active) {
-        const hours = (Date.now() - new Date(profile.username_claimed_at).getTime()) / (1000 * 60 * 60)
-        active = hours < 24
+      if (!profile || profile.status === 'banned' || profile.status === 'suspended') {
+        router.push('/auth')
+        return
       }
 
-      if (!hasName || !active) {
-        router.push('/')
+      if (!isUsernameActive(profile)) {
+        router.push('/auth')
         return
       }
 
       if (!codeParam) {
         setError('Group not available. Invalid link.')
-        setLoading(false)
-        return
-      }
-
-      const code = codeParam.toLowerCase()
-      const { data: invite, error: invErr } = await supabase
-        .from('vanish_group_invites')
-        .select('*')
-        .ilike('code', code)
-        .maybeSingle()
-
-      if (invErr) {
-        setError(invErr.message)
-        setLoading(false)
-        return
-      }
-      if (!invite) {
-        setError('Group not available. This link may have vanished.')
-        setLoading(false)
-        return
-      }
-      if (invite.revoked_at) {
-        setError('Group not available. This link was revoked.')
-        setLoading(false)
-        return
-      }
-      if (invite.expires_at && new Date(invite.expires_at).getTime() <= Date.now()) {
-        setError('Group not available. This link has expired.')
-        setLoading(false)
-        return
-      }
-
-      const { data: group } = await supabase
-        .from('vanish_groups')
-        .select('*')
-        .eq('id', invite.group_id)
-        .maybeSingle()
-
-      if (!group || group.died_at) {
-        setError('Group not available. This group has vanished.')
-        setLoading(false)
-        return
-      }
-
-      const { data: exited } = await supabase
-        .from('vanish_group_exits')
-        .select('user_id')
-        .eq('group_id', invite.group_id)
-        .eq('user_id', user.id)
-        .maybeSingle()
-
-      if (exited) {
-        setError('You left this group. You cannot join this group again with this link.')
         setLoading(false)
         return
       }
@@ -146,8 +91,9 @@ export default function GroupInvitePage() {
       return
     }
 
+    const hash = typeof window !== 'undefined' ? window.location.hash : ''
     takeReturnTo()
-    router.replace(`/group/${data.group_id}`)
+    router.replace(`/group/${data.group_id}${hash}`)
   }
 
   if (loading) {
@@ -196,7 +142,12 @@ export default function GroupInvitePage() {
                 <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} className="mt-1" />
                 <span>I understand. If I leave, I cannot join this group again.</span>
               </label>
-              <button type="button" disabled={!accepted || joining || !ready} onClick={join} className="w-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-black font-semibold py-3 rounded-xl">
+              <button
+                type="button"
+                disabled={!accepted || joining || !ready}
+                onClick={join}
+                className="w-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-black font-semibold py-3 rounded-xl"
+              >
                 {joining ? 'Joining…' : 'Join group'}
               </button>
             </div>

@@ -5,19 +5,18 @@ import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import Image from 'next/image'
 import { getLang, setLang, translations, type Lang } from '@/lib/i18n'
-import { generateKeyPair, exportPublicKey, exportPrivateKey } from '@/lib/e2ee' // ADDED
+import { getStoredPrivateKey, generateAndStoreKeyPair } from '@/lib/keyStore'
 
-const ADMIN_ID = 'a78d8a8e-de03-4159-a3c2-b5788e7cf5b7'
+const PROFILE_COLS =
+  'id, username, avatar_icon, bio, public_key, is_offline, username_claimed_at, status, suspended_until, created_at'
 
 function getExpiryLabel(profile: any, lang: Lang): string | null {
-  if (!profile?.username) return null
-  if (profile.is_permanent_username) return lang === 'sw' ? 'Ya kudumu' : 'Permanent'
-  if (!profile.username_claimed_at) return null
+  if (!profile?.username || !profile?.username_claimed_at) return null
   const end = new Date(profile.username_claimed_at).getTime() + 24 * 60 * 60 * 1000
   const msLeft = end - Date.now()
   if (msLeft <= 0) return lang === 'sw' ? 'Imeisha — anza tena' : 'Expired — Get Started again'
-  const hours = Math.floor(msLeft / (1000 * 60 * 60))
-  const mins = Math.floor((msLeft % (1000 * 60 * 60)) / (1000 * 60))
+  const hours = Math.floor(msLeft / 3600000)
+  const mins = Math.floor((msLeft % 3600000) / 60000)
   if (lang === 'sw') return hours >= 1 ? `Inaisha baada ya ${hours}s ${mins}d` : `Inaisha baada ya ${mins}d`
   return hours >= 1 ? `Expires in ${hours}h ${mins}m` : `Expires in ${mins}m`
 }
@@ -80,19 +79,22 @@ export default function HomePage() {
   }
 
   const loadLetterCount = async (userId: string) => {
-    const { count } = await supabase.from('letters').select('*', { count: 'exact', head: true }).eq('to_id', userId).is('read_at', null)
+    const { count } = await supabase
+      .from('letters')
+      .select('id', { count: 'exact', head: true })
+      .eq('to_id', userId)
+      .is('read_at', null)
     setLetterCount(count || 0)
   }
 
-  // ADDED: Ensure E2EE Keys exist
   const ensureKeys = async (userId: string) => {
-    let privKeyJwk = localStorage.getItem('vanish_priv_key')
-    if (!privKeyJwk) {
-      const pair = await generateKeyPair()
-      const exportedPub = await exportPublicKey(pair.publicKey)
-      const exportedPriv = await exportPrivateKey(pair.privateKey)
-      localStorage.setItem('vanish_priv_key', JSON.stringify(exportedPriv))
-      await supabase.from('profiles').update({ public_key: exportedPub }).eq('id', userId)
+    const existing = await getStoredPrivateKey()
+    if (existing) return
+    try {
+      const generated = await generateAndStoreKeyPair()
+      await supabase.from('profiles').update({ public_key: generated.publicKeyJwk }).eq('id', userId)
+    } catch (e) {
+      console.error('Failed to generate keys', e)
     }
   }
 
@@ -104,50 +106,59 @@ export default function HomePage() {
       if (!user) { router.push('/auth'); return }
       setUser(user)
 
-      // Generate Keys
       await ensureKeys(user.id)
 
-      let { data: profileData } = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle()
+      let { data: profileData } = await supabase
+        .from('profiles')
+        .select(PROFILE_COLS)
+        .eq('id', user.id)
+        .maybeSingle()
 
-      if (user.id === ADMIN_ID) {
-        const needsRepair = !profileData || profileData.username !== 'LESTAT' || profileData.is_permanent_username !== true || profileData.is_offline === true
-        if (needsRepair) {
-          await supabase.from('profiles').upsert({
-            id: user.id, username: 'LESTAT', is_permanent_username: true, is_offline: false,
-            username_claimed_at: new Date().toISOString(), status: 'active',
-          })
-          const { data: fixed } = await supabase.from('profiles').select('*').eq('id', user.id).maybeSingle()
-          profileData = fixed
-        }
+      if (profileData?.status === 'banned') {
+        await supabase.auth.signOut()
+        router.push('/auth')
+        return
       }
 
-      if (profileData?.status === 'banned') { await supabase.auth.signOut(); router.push('/auth'); return }
       if (profileData?.status === 'suspended') {
         const until = profileData.suspended_until ? new Date(profileData.suspended_until).getTime() : null
         if (until && until <= Date.now()) {
-          await supabase.from('profiles').update({ status: 'active', suspended_until: null }).eq('id', user.id)
+          const { data: { session } } = await supabase.auth.getSession()
+          if (session?.access_token) {
+            await fetch('/api/restore-expired', {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${session.access_token}` },
+            })
+          }
           profileData = { ...profileData, status: 'active', suspended_until: null }
-        } else { router.push('/appeal'); return }
+        } else {
+          router.push('/appeal')
+          return
+        }
       }
 
-      if (profileData?.username) {
-        if (profileData.is_permanent_username) { setProfile(profileData) }
-        else if (profileData.username_claimed_at) {
-          const hoursPassed = (Date.now() - new Date(profileData.username_claimed_at).getTime()) / 3600000
-          setProfile(hoursPassed < 24 ? profileData : null)
-        } else { setProfile(null) }
-      } else { setProfile(null) }
+      const claimedAt = profileData?.username_claimed_at
+        ? new Date(profileData.username_claimed_at).getTime()
+        : 0
+      const active = !!profileData?.username && claimedAt > 0 && (Date.now() - claimedAt) < 24 * 3600 * 1000
+      setProfile(active ? profileData : null)
 
       setExpiryLabel(getExpiryLabel(profileData, getLang()))
       await loadBlockedUsers(user.id)
       await loadLetterCount(user.id)
       setLoading(false)
 
-      channel = supabase.channel(`profile-status-${user.id}`).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${user.id}` },
-        async (payload) => {
-          const row = payload.new as any
-          await kickIfBlocked(row?.status, row?.suspended_until)
-        }).subscribe()
+      channel = supabase
+        .channel(`profile-status-${user.id}`)
+        .on(
+          'postgres_changes',
+          { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${user.id}` },
+          async (payload) => {
+            const row = payload.new as any
+            await kickIfBlocked(row?.status, row?.suspended_until)
+          }
+        )
+        .subscribe()
     }
     loadData()
     return () => { if (channel) supabase.removeChannel(channel) }
@@ -160,29 +171,48 @@ export default function HomePage() {
     return () => clearInterval(id)
   }, [profile, lang])
 
-  const changeLang = (next: Lang) => { setLang(next); setLangState(next); if (profile) setExpiryLabel(getExpiryLabel(profile, next)) }
+  const changeLang = (next: Lang) => {
+    setLang(next)
+    setLangState(next)
+    if (profile) setExpiryLabel(getExpiryLabel(profile, next))
+  }
 
   const createInvite = async () => {
     setInviteMsg(''); setInviteUrl(''); setInviteCode(''); setCreatingInvite(true)
     try {
       const { data: { session } } = await supabase.auth.getSession()
       if (!session) { setInviteMsg('Session expired — Get Started again'); return }
-      const res = await fetch('/api/create-invite', { method: 'POST', headers: { Authorization: `Bearer ${session.access_token}` } })
+      const res = await fetch('/api/create-invite', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      })
       const text = await res.text()
       let data: any = {}
       try { data = JSON.parse(text) } catch { setInviteMsg(`Error ${res.status}`); return }
       if (!res.ok || data.error) { setInviteMsg(data.error || `Failed ${res.status}`); return }
       const full = `${window.location.origin}${data.url}`
       setInviteUrl(full); setInviteCode(data.code || '')
-      try { await navigator.clipboard.writeText(full); setInviteMsg(lang === 'sw' ? 'Imenakiliwa' : 'Link copied') } 
-      catch { setInviteMsg(lang === 'sw' ? 'Kiungo kiko tayari' : 'Link ready') }
-    } catch (e: any) { setInviteMsg(e?.message || 'Error') } finally { setCreatingInvite(false) }
+      try {
+        await navigator.clipboard.writeText(full)
+        setInviteMsg(lang === 'sw' ? 'Imenakiliwa' : 'Link copied')
+      } catch {
+        setInviteMsg(lang === 'sw' ? 'Kiungo kiko tayari' : 'Link ready')
+      }
+    } catch (e: any) {
+      setInviteMsg(e?.message || 'Error')
+    } finally {
+      setCreatingInvite(false)
+    }
   }
 
   const copyInvite = async () => {
     if (!inviteUrl) return
-    try { await navigator.clipboard.writeText(inviteUrl); setInviteMsg(lang === 'sw' ? 'Imenakiliwa' : 'Link copied') } 
-    catch { setInviteMsg('Copy failed') }
+    try {
+      await navigator.clipboard.writeText(inviteUrl)
+      setInviteMsg(lang === 'sw' ? 'Imenakiliwa' : 'Link copied')
+    } catch {
+      setInviteMsg('Copy failed')
+    }
   }
 
   const revokeInvite = async () => {
@@ -192,13 +222,17 @@ export default function HomePage() {
       const { data: { session } } = await supabase.auth.getSession()
       if (!session) return
       const res = await fetch('/api/revoke-invite', {
-        method: 'POST', headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: inviteCode }),
       })
       const data = await res.json()
       if (!res.ok || data.error) { setInviteMsg(data.error || 'Failed'); return }
-      setInviteUrl(''); setInviteCode(''); setInviteMsg(lang === 'sw' ? 'Kiungo kimebatilishwa' : 'Link revoked')
-    } finally { setRevoking(false) }
+      setInviteUrl(''); setInviteCode('')
+      setInviteMsg(lang === 'sw' ? 'Kiungo kimebatilishwa' : 'Link revoked')
+    } finally {
+      setRevoking(false)
+    }
   }
 
   const unblockUser = async (blockedId: string) => {
@@ -208,7 +242,11 @@ export default function HomePage() {
   }
 
   if (loading) {
-    return <div className="min-h-screen bg-black flex items-center justify-center"><div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" /></div>
+    return (
+      <div className="min-h-screen bg-black flex items-center justify-center">
+        <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+      </div>
+    )
   }
 
   return (
@@ -271,13 +309,17 @@ export default function HomePage() {
               <p className="text-sm font-medium mb-1">{copy.yourLink}</p>
               <p className="text-xs text-zinc-500 mb-3">{copy.linkHelp}</p>
               {!inviteUrl ? (
-                <button onClick={createInvite} disabled={creatingInvite} className="w-full py-3 rounded-xl bg-cyan-500 text-black text-sm font-medium disabled:opacity-50">{creatingInvite ? '…' : copy.createLink}</button>
+                <button onClick={createInvite} disabled={creatingInvite} className="w-full py-3 rounded-xl bg-cyan-500 text-black text-sm font-medium disabled:opacity-50">
+                  {creatingInvite ? '…' : copy.createLink}
+                </button>
               ) : (
                 <div className="space-y-2">
                   <p className="text-[11px] font-mono text-cyan-300 break-all bg-black/40 rounded-xl p-3 border border-zinc-800">{inviteUrl}</p>
                   <div className="flex gap-2">
                     <button onClick={copyInvite} className="flex-1 py-2 rounded-xl bg-zinc-800 text-sm">{copy.copy}</button>
-                    <button onClick={revokeInvite} disabled={revoking} className="flex-1 py-2 rounded-xl border border-red-900 text-red-300 text-sm disabled:opacity-50">{revoking ? '…' : copy.revoke}</button>
+                    <button onClick={revokeInvite} disabled={revoking} className="flex-1 py-2 rounded-xl border border-red-900 text-red-300 text-sm disabled:opacity-50">
+                      {revoking ? '…' : copy.revoke}
+                    </button>
                   </div>
                 </div>
               )}
@@ -287,7 +329,6 @@ export default function HomePage() {
         </div>
 
         <div className="pb-8 pt-2 flex flex-wrap items-center justify-center gap-3 text-xs text-zinc-600">
-          {user?.id === ADMIN_ID && <button onClick={() => router.push('/admin/reports')} className="hover:text-purple-400">Admin</button>}
           <button onClick={() => router.push('/terms')} className="hover:text-zinc-400">{t.termsShort || 'Terms'}</button>
           <button onClick={() => router.push('/privacy')} className="hover:text-zinc-400">{t.privacyShort || 'Privacy'}</button>
         </div>

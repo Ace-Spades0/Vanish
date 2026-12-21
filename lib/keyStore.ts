@@ -89,3 +89,18 @@ export async function generateAndStoreKeyPair(): Promise<{
     publicKeyJwk: JSON.stringify(pubJwk),
   }
 }
+
+export async function clearStoredPrivateKey(): Promise<void> {
+  try {
+    const db = await openDb()
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite')
+      tx.objectStore(STORE).delete(KEY_ID)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } catch {}
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(KEY_ID)
+  } catch {}
+}

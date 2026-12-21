@@ -1,20 +1,14 @@
 'use client'
+
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
-function isUsernameActive(profile: {
-  username?: string | null
-  username_claimed_at?: string | null
-  is_permanent_username?: boolean | null
-}) {
-  if (!profile?.username) return false
-  if (profile.is_permanent_username) return true
-  if (!profile.username_claimed_at) return false
-  const hoursPassed =
-    (Date.now() - new Date(profile.username_claimed_at).getTime()) /
-    (1000 * 60 * 60)
-  return hoursPassed < 24
+
+function isUsernameActive(profile: { username?: string | null; username_claimed_at?: string | null }) {
+  if (!profile?.username || !profile.username_claimed_at) return false
+  return (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000 < 24
 }
+
 type ActiveChat = {
   conversationId: string
   otherUsername: string
@@ -22,6 +16,7 @@ type ActiveChat = {
   lastAt: string
   liveCount: number
 }
+
 export default function ActiveChatsPage() {
   const router = useRouter()
   const [loading, setLoading] = useState(true)
@@ -30,21 +25,19 @@ export default function ActiveChatsPage() {
   const [chats, setChats] = useState<ActiveChat[]>([])
   const [ending, setEnding] = useState<string | null>(null)
   const [hint, setHint] = useState('')
+
   const load = async () => {
     setHint('')
-    const {
-      data: { user },
-    } = await supabase.auth.getUser()
-    if (!user) {
-      router.push('/auth')
-      return
-    }
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) { router.push('/auth'); return }
     setUserId(user.id)
+
     const { data: myProfile } = await supabase
       .from('profiles')
-      .select('username, username_claimed_at, is_permanent_username, status')
+      .select('username, username_claimed_at, status')
       .eq('id', user.id)
       .maybeSingle()
+
     if (myProfile?.status === 'banned') {
       await supabase.auth.signOut()
       router.push('/auth')
@@ -58,10 +51,10 @@ export default function ActiveChatsPage() {
       router.push('/username')
       return
     }
-    setMyUsername(myProfile!.username)
+    setMyUsername(myProfile!.username!)
+
     const nowIso = new Date().toISOString()
 
-    // Blocks either direction — hide those chats
     const { data: blockRows } = await supabase
       .from('blocks')
       .select('blocker_id, blocked_id')
@@ -79,18 +72,15 @@ export default function ActiveChatsPage() {
       .gt('expires_at', nowIso)
       .order('created_at', { ascending: false })
       .limit(400)
+
     if (error) {
       setHint(error.message)
       setChats([])
       setLoading(false)
       return
     }
-    type Acc = {
-      conversationId: string
-      senders: Set<string>
-      lastAt: string
-      liveCount: number
-    }
+
+    type Acc = { conversationId: string; senders: Set<string>; lastAt: string; liveCount: number }
     const map = new Map<string, Acc>()
     for (const m of msgs || []) {
       if (!m.conversation_id) continue
@@ -112,27 +102,32 @@ export default function ActiveChatsPage() {
         }
       }
     }
+
     const myName = (myProfile!.username || '').toLowerCase()
     const mine = Array.from(map.values()).filter((c) => {
       if (c.senders.has(user.id)) return true
       const parts = c.conversationId.toLowerCase().split('_')
       return parts.includes(myName)
     })
+
     if (mine.length === 0) {
       setChats([])
       setLoading(false)
       return
     }
+
     const otherIds = new Set<string>()
     for (const c of mine) {
       for (const sid of c.senders) {
         if (sid !== user.id) otherIds.add(sid)
       }
     }
+
     const { data: profiles } = await supabase
       .from('profiles')
-      .select('id, username, avatar_icon, username_claimed_at, is_permanent_username')
+      .select('id, username, avatar_icon, username_claimed_at')
       .in('id', Array.from(otherIds).length ? Array.from(otherIds) : ['00000000-0000-0000-0000-000000000000'])
+
     const byId = new Map((profiles || []).map((p) => [p.id, p]))
     const needNames = new Set<string>()
     for (const c of mine) {
@@ -141,16 +136,16 @@ export default function ActiveChatsPage() {
         if (p && p.toLowerCase() !== myName) needNames.add(p)
       }
     }
+
     let byName = new Map<string, any>()
     if (needNames.size > 0) {
       const { data: byUser } = await supabase
         .from('profiles')
-        .select('id, username, avatar_icon, username_claimed_at, is_permanent_username')
+        .select('id, username, avatar_icon, username_claimed_at')
         .in('username', Array.from(needNames))
-      byName = new Map(
-        (byUser || []).map((p) => [String(p.username).toLowerCase(), p])
-      )
+      byName = new Map((byUser || []).map((p) => [String(p.username).toLowerCase(), p]))
     }
+
     const list: ActiveChat[] = []
     for (const c of mine) {
       if (c.liveCount < 1) continue
@@ -180,15 +175,14 @@ export default function ActiveChatsPage() {
         liveCount: c.liveCount,
       })
     }
-    list.sort(
-      (a, b) => new Date(b.lastAt).getTime() - new Date(a.lastAt).getTime()
-    )
+
+    list.sort((a, b) => new Date(b.lastAt).getTime() - new Date(a.lastAt).getTime())
     setChats(list)
     setLoading(false)
   }
-  useEffect(() => {
-    load()
-  }, [])
+
+  useEffect(() => { load() }, [])
+
   const endChat = async (conversationId: string) => {
     if (!userId || ending) return
     setEnding(conversationId)
@@ -201,6 +195,7 @@ export default function ActiveChatsPage() {
     setChats((prev) => prev.filter((c) => c.conversationId !== conversationId))
     setEnding(null)
   }
+
   if (loading) {
     return (
       <div className="min-h-screen bg-black text-white flex items-center justify-center">
@@ -208,6 +203,7 @@ export default function ActiveChatsPage() {
       </div>
     )
   }
+
   return (
     <div className="min-h-screen bg-black text-white px-4 py-8">
       <div className="max-w-md mx-auto">
@@ -222,9 +218,7 @@ export default function ActiveChatsPage() {
         <p className="text-sm text-zinc-500 mb-6">
           Live chats only. Blocked users do not appear. Tap a name to open.
         </p>
-        {hint && (
-          <p className="text-sm text-red-400 mb-4 break-words">{hint}</p>
-        )}
+        {hint && <p className="text-sm text-red-400 mb-4 break-words">{hint}</p>}
         {chats.length === 0 ? (
           <div className="rounded-2xl border border-zinc-800 bg-zinc-950 p-8 text-center">
             <p className="text-zinc-500 text-sm">No active chat</p>
@@ -239,10 +233,7 @@ export default function ActiveChatsPage() {
         ) : (
           <div className="space-y-3">
             {chats.map((c) => (
-              <div
-                key={c.conversationId}
-                className="flex items-center gap-3 p-4 rounded-2xl bg-zinc-900 border border-zinc-800"
-              >
+              <div key={c.conversationId} className="flex items-center gap-3 p-4 rounded-2xl bg-zinc-900 border border-zinc-800">
                 <button
                   type="button"
                   onClick={() => router.push(`/chat/${c.otherUsername}`)}

@@ -10,24 +10,21 @@ function StatusBadge({ status }: { status: string }) {
   if (s === 'pending') {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-full border border-zinc-600 bg-zinc-800/90 px-3 py-1 text-xs font-semibold tracking-wide text-zinc-300">
-        <span aria-hidden>⚠️</span>
-        PENDING
+        <span aria-hidden>⚠️</span> PENDING
       </span>
     )
   }
   if (s === 'rejected') {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-full border border-red-500/50 bg-red-950/80 px-3 py-1 text-xs font-semibold tracking-wide text-red-400">
-        <span aria-hidden>⛔</span>
-        REJECTED
+        <span aria-hidden>⛔</span> REJECTED
       </span>
     )
   }
   if (s === 'approved') {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-950/60 px-3 py-1 text-xs font-semibold tracking-wide text-emerald-400">
-        <span aria-hidden>✓</span>
-        APPROVED
+        <span aria-hidden>✓</span> APPROVED
       </span>
     )
   }
@@ -61,16 +58,21 @@ export default function AppealPage() {
   const [appeals, setAppeals] = useState<any[]>([])
   const [remainLabel, setRemainLabel] = useState('')
 
+  const restoreIfExpired = async () => {
+    const { data: { session } } = await supabase.auth.getSession()
+    if (session?.access_token) {
+      await fetch('/api/restore-expired', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      })
+    }
+  }
+
   useEffect(() => {
     setLangState(getLang())
     const init = async () => {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
-      if (!user) {
-        router.push('/auth')
-        return
-      }
+      const { data: { user } } = await supabase.auth.getUser()
+      if (!user) { router.push('/auth'); return }
 
       const { data: p } = await supabase
         .from('profiles')
@@ -86,10 +88,7 @@ export default function AppealPage() {
       if (p.status === 'suspended' && p.suspended_until) {
         const until = new Date(p.suspended_until).getTime()
         if (until <= Date.now()) {
-          await supabase
-            .from('profiles')
-            .update({ status: 'active', suspended_until: null })
-            .eq('id', user.id)
+          await restoreIfExpired()
           router.push('/home')
           return
         }
@@ -97,9 +96,7 @@ export default function AppealPage() {
 
       setProfile(p)
 
-      const {
-        data: { session },
-      } = await supabase.auth.getSession()
+      const { data: { session } } = await supabase.auth.getSession()
       const res = await fetch('/api/appeal', {
         headers: { Authorization: `Bearer ${session?.access_token || ''}` },
       })
@@ -115,10 +112,11 @@ export default function AppealPage() {
       setRemainLabel('')
       return
     }
-    const tick = () => {
+    const tick = async () => {
       const ms = new Date(profile.suspended_until).getTime() - Date.now()
       if (ms <= 0) {
         setRemainLabel('0m')
+        await restoreIfExpired()
         router.push('/home')
         return
       }
@@ -132,9 +130,7 @@ export default function AppealPage() {
   const submit = async () => {
     setSending(true)
     setStatusMsg('')
-    const {
-      data: { session },
-    } = await supabase.auth.getSession()
+    const { data: { session } } = await supabase.auth.getSession()
     const res = await fetch('/api/appeal', {
       method: 'POST',
       headers: {
@@ -150,9 +146,7 @@ export default function AppealPage() {
       return
     }
     if (data.auto_restored) {
-      setStatusMsg(
-        'Appeal accepted. Your account is active again. Redirecting…'
-      )
+      setStatusMsg('Appeal accepted. Your account is active again. Redirecting…')
       setTimeout(() => router.push('/home'), 1500)
       setSending(false)
       return
@@ -180,13 +174,8 @@ export default function AppealPage() {
     )
   }
 
-  const until =
-    profile?.suspended_until &&
-    new Date(profile.suspended_until).toLocaleString()
-
-  const hasPending = appeals.some(
-    (a) => (a.status || '').toLowerCase() === 'pending'
-  )
+  const until = profile?.suspended_until && new Date(profile.suspended_until).toLocaleString()
+  const hasPending = appeals.some((a) => (a.status || '').toLowerCase() === 'pending')
 
   return (
     <div className="min-h-screen bg-black text-white px-4 py-10">
@@ -194,86 +183,61 @@ export default function AppealPage() {
         <h1 className="text-2xl font-bold mb-6">Account suspended</h1>
 
         {profile?.status === 'banned' ? (
-          <p className="text-red-400 text-sm mb-6">
-            This account is permanently restricted.
-          </p>
+          <p className="text-red-400 text-sm mb-6">This account is permanently restricted.</p>
         ) : (
           <div className="mb-6 rounded-2xl border border-cyan-500/20 bg-zinc-900/80 p-4">
-            <p className="text-xs text-zinc-500 uppercase tracking-wide mb-1">
-              Time until account can be fully active
-            </p>
-            <p className="text-2xl font-semibold text-cyan-400 tabular-nums">
-              {remainLabel || '—'}
-            </p>
-            <p className="text-xs text-zinc-500 mt-2">
-              Ends: {until || '—'}
-            </p>
+            <p className="text-xs text-zinc-500 uppercase tracking-wide mb-1">Time until account can be fully active</p>
+            <p className="text-2xl font-semibold text-cyan-400 tabular-nums">{remainLabel || '—'}</p>
+            <p className="text-xs text-zinc-500 mt-2">Ends: {until || '—'}</p>
           </div>
         )}
 
-        {(profile?.status === 'suspended' || profile?.status === 'banned') &&
-          !hasPending && (
-            <>
-              <textarea
-                value={message}
-                onChange={(e) => setMessage(e.target.value.slice(0, 500))}
-                placeholder="Explain why your account should be restored (max 500)"
-                rows={5}
-                className="w-full p-3 rounded-xl bg-zinc-900 border border-zinc-700 text-sm mb-2"
-              />
-              <p className="text-xs text-zinc-500 mb-3">{message.length}/500</p>
-              <button
-                onClick={submit}
-                disabled={sending}
-                className="w-full bg-cyan-500 hover:bg-cyan-400 text-black font-semibold py-3 rounded-xl disabled:opacity-50 mb-4"
-              >
-                {sending ? 'Please wait...' : 'Submit appeal'}
-              </button>
-            </>
-          )}
-
-        {(profile?.status === 'suspended' || profile?.status === 'banned') &&
-          hasPending && (
-            <p className="text-sm text-zinc-400 mb-4">
-              You already have an appeal under review. Wait for a decision or
-              for the timer to reach zero.
-            </p>
-          )}
-
-        {statusMsg && (
-          <p className="text-center text-sm text-cyan-400 mb-4">{statusMsg}</p>
+        {(profile?.status === 'suspended' || profile?.status === 'banned') && !hasPending && (
+          <>
+            <textarea
+              value={message}
+              onChange={(e) => setMessage(e.target.value.slice(0, 500))}
+              placeholder="Explain why your account should be restored (max 500)"
+              rows={5}
+              className="w-full p-3 rounded-xl bg-zinc-900 border border-zinc-700 text-sm mb-2"
+            />
+            <p className="text-xs text-zinc-500 mb-3">{message.length}/500</p>
+            <button
+              onClick={submit}
+              disabled={sending}
+              className="w-full bg-cyan-500 hover:bg-cyan-400 text-black font-semibold py-3 rounded-xl disabled:opacity-50 mb-4"
+            >
+              {sending ? 'Please wait...' : 'Submit appeal'}
+            </button>
+          </>
         )}
+
+        {(profile?.status === 'suspended' || profile?.status === 'banned') && hasPending && (
+          <p className="text-sm text-zinc-400 mb-4">
+            You already have an appeal under review. Wait for a decision or for the timer to reach zero.
+          </p>
+        )}
+
+        {statusMsg && <p className="text-center text-sm text-cyan-400 mb-4">{statusMsg}</p>}
 
         {appeals.length > 0 && (
           <div className="space-y-3 mb-8">
             {appeals.map((a) => (
-              <div
-                key={a.id}
-                className="p-4 rounded-2xl bg-zinc-900 border border-zinc-800"
-              >
+              <div key={a.id} className="p-4 rounded-2xl bg-zinc-900 border border-zinc-800">
                 <div className="flex items-center justify-between gap-2 mb-2">
                   <StatusBadge status={a.status} />
                   <p className="text-[11px] text-zinc-500">
-                    {a.created_at
-                      ? new Date(a.created_at).toLocaleString()
-                      : '—'}
+                    {a.created_at ? new Date(a.created_at).toLocaleString() : '—'}
                   </p>
                 </div>
-                <p className="text-sm text-zinc-200 whitespace-pre-wrap">
-                  {a.message}
-                </p>
-                {a.admin_note && (
-                  <p className="text-xs text-cyan-400/90 mt-2">{a.admin_note}</p>
-                )}
+                <p className="text-sm text-zinc-200 whitespace-pre-wrap">{a.message}</p>
+                {a.admin_note && <p className="text-xs text-cyan-400/90 mt-2">{a.admin_note}</p>}
               </div>
             ))}
           </div>
         )}
 
-        <button
-          onClick={logout}
-          className="w-full bg-zinc-800 hover:bg-zinc-700 py-3 rounded-xl"
-        >
+        <button onClick={logout} className="w-full bg-zinc-800 hover:bg-zinc-700 py-3 rounded-xl">
           Logout
         </button>
       </div>
