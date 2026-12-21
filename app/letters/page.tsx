@@ -99,7 +99,7 @@ export default function LettersPage() {
         .eq('id', user.id)
         .maybeSingle()
       if (profile?.status === 'banned') {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         router.push('/auth')
         return
       }

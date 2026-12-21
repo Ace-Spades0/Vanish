@@ -41,7 +41,7 @@ export default function UsernamePage() {
       }
 
       if (profile?.status === 'banned') {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         router.replace('/auth')
         return
       }

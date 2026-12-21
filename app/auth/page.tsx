@@ -7,6 +7,18 @@ import { supabase } from '@/lib/supabase'
 import { Turnstile } from '@marsidev/react-turnstile'
 import { getLang, setLang, translations, type Lang } from '@/lib/i18n'
 import { takeReturnTo } from '@/lib/returnTo'
+import { getStoredPrivateKey, generateAndStoreKeyPair } from '@/lib/keyStore'
+
+async function ensureKeysForUser(userId: string) {
+  const existing = await getStoredPrivateKey()
+  if (existing) return
+  try {
+    const generated = await generateAndStoreKeyPair()
+    await supabase.from('profiles').update({ public_key: generated.publicKeyJwk }).eq('id', userId)
+  } catch (e) {
+    console.error('Key init failed', e)
+  }
+}
 
 export default function AuthPage() {
   const [message, setMessage] = useState('')
@@ -31,7 +43,7 @@ export default function AuthPage() {
           .maybeSingle()
 
         if (profile?.status === 'banned') {
-          await supabase.auth.signOut()
+          await supabase.auth.signOut({ scope: 'local' })
           setChecking(false)
           return
         }
@@ -39,9 +51,10 @@ export default function AuthPage() {
           router.push('/appeal')
           return
         }
-        if (profile?.username && profile.username_claimed_at) {
+        if (profile?.username && profile?.username_claimed_at) {
           const hours = (Date.now() - new Date(profile.username_claimed_at).getTime()) / 3600000
           if (hours < 24) {
+            await ensureKeysForUser(user.id)
             const ret = takeReturnTo()
             router.push(ret || '/home')
             return
@@ -122,7 +135,7 @@ export default function AuthPage() {
         .maybeSingle()
 
       if (existing?.status === 'banned') {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         setMessage('This identity is restricted.')
         setLoading(false)
         return
@@ -141,6 +154,9 @@ export default function AuthPage() {
       if (!name || !stillValid) {
         name = await assignUsernameViaApi()
       }
+
+      // Publish E2EE public key immediately after username is ready
+      await ensureKeysForUser(user.id)
 
       setAssignedName(name)
       setMessage('Your temporary name is ready.')

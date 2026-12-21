@@ -185,7 +185,7 @@ export default function GroupRoomPage() {
 
   const markVanished = () => { setVanishedOpen(true); setError('This group has vanished'); setMessages([]) }
   const markRemovedByAdmin = () => { setRemovedByAdmin(true); setMessages([]); setError(''); setInfo('') }
-  const goLandingClearSession = async () => { try { await supabase.auth.signOut() } catch {} router.replace('/') }
+  const goLandingClearSession = async () => { try { await supabase.auth.signOut({ scope: 'local' }) } catch {} router.replace('/') }
 
   const loadMemberReports = async () => {
     if (!groupId) return

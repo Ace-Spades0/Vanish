@@ -45,7 +45,7 @@ export default function ProfilePage() {
         .maybeSingle()
       if (!profile) { router.push('/auth'); return }
       if (profile.status === 'suspended') { router.push('/appeal'); return }
-      if (profile.status === 'banned') { await supabase.auth.signOut(); router.push('/'); return }
+      if (profile.status === 'banned') { await supabase.auth.signOut({ scope: 'local' }); router.push('/'); return }
       setUsername(profile.username || '')
       setIsOffline(!!profile.is_offline)
       setAvatarIcon(profile.avatar_icon || '')
@@ -80,11 +80,11 @@ export default function ProfilePage() {
         })
       }
       await clearStoredPrivateKey()
-      await supabase.auth.signOut()
+      await supabase.auth.signOut({ scope: 'local' })
       setModal(null)
       router.replace('/')
     } catch {
-      await supabase.auth.signOut()
+      await supabase.auth.signOut({ scope: 'local' })
       router.replace('/')
     } finally {
       setWorking(false)

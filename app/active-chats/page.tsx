@@ -39,7 +39,7 @@ export default function ActiveChatsPage() {
       .maybeSingle()
 
     if (myProfile?.status === 'banned') {
-      await supabase.auth.signOut()
+      await supabase.auth.signOut({ scope: 'local' })
       router.push('/auth')
       return
     }

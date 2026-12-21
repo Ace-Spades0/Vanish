@@ -61,7 +61,7 @@ export default function HomePage() {
   }[lang]
 
   const kickIfBlocked = async (status?: string, suspended_until?: string | null) => {
-    if (status === 'banned') { await supabase.auth.signOut(); router.push('/auth'); return true }
+    if (status === 'banned') { await supabase.auth.signOut({ scope: 'local' }); router.push('/auth'); return true }
     if (status === 'suspended') {
       const until = suspended_until ? new Date(suspended_until).getTime() : null
       if (until && until <= Date.now()) return false
@@ -115,7 +115,7 @@ export default function HomePage() {
         .maybeSingle()
 
       if (profileData?.status === 'banned') {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         router.push('/auth')
         return
       }

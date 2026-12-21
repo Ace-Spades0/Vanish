@@ -72,7 +72,7 @@ export default function SearchPage() {
     const checkUser = async () => {
       const { data: { user } } = await supabase.auth.getUser()
       if (!user) {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         router.replace('/')
         return
       }
@@ -87,7 +87,7 @@ export default function SearchPage() {
         return
       }
       if (!isUsernameActive(profile || {})) {
-        await supabase.auth.signOut()
+        await supabase.auth.signOut({ scope: 'local' })
         router.replace('/')
         return
       }

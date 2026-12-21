@@ -162,7 +162,7 @@ export default function AppealPage() {
   }
 
   const logout = async () => {
-    await supabase.auth.signOut()
+    await supabase.auth.signOut({ scope: 'local' })
     router.push('/auth')
   }
 
