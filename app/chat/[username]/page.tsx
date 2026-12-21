@@ -159,7 +159,7 @@ export default function ChatPage() {
   const settingsChannelRef = useRef<any>(null)
   const blocksChannelRef = useRef<any>(null)
   const aesKeyRef = useRef<CryptoKey | undefined>(undefined)
-  const myPrivKeyRef = useRef<CryptoKey | undefined>(undefined)
+  const myPrivKeyRef = useRef<CryptoKey | null>(null)
   const myPubKeyRef = useRef<string | undefined>(undefined)
   const targetPubKeyRef = useRef<string | undefined>(undefined)
   const hadMessagesRef = useRef(false)
