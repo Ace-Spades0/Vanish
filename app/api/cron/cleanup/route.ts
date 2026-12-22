@@ -27,13 +27,15 @@ export async function GET(req: Request) {
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY
-  if (!supabaseUrl || !serviceKey) return NextResponse.json({ error: 'Missing Supabase env' }, { status: 500 })
+  if (!supabaseUrl || !serviceKey) {
+    return NextResponse.json({ error: 'Missing Supabase env' }, { status: 500 })
+  }
 
   const service = createClient(supabaseUrl, serviceKey)
   const now = new Date().toISOString()
   const nowDate = new Date()
-  const weekAgo = new Date(nowDate.getTime() - 7 * 86400 * 1000).toISOString()
   const dayAgo = new Date(nowDate.getTime() - 24 * 3600 * 1000).toISOString()
+  const weekAgo = new Date(nowDate.getTime() - 7 * 86400 * 1000).toISOString()
   const sevenDaysAgo = new Date(nowDate.getTime() - 7 * 86400 * 1000).toISOString()
 
   const results: Record<string, any> = { ok: true, at: now }
@@ -82,6 +84,33 @@ export async function GET(req: Request) {
     }
   } catch (err: any) { results.group_error = err.message }
 
+  // Expired direct_conversations: delete related messages/settings first, then conversations
+  try {
+    const { data: expiredConvs } = await service
+      .from('direct_conversations')
+      .select('id')
+      .lt('expires_at', now)
+    const convIds = (expiredConvs || []).map((c) => String(c.id))
+    if (convIds.length) {
+      const { data: cMedia } = await service
+        .from('messages')
+        .select('content')
+        .in('conversation_id', convIds)
+        .in('type', ['image', 'video', 'file'])
+      const cPaths = (cMedia || []).map((m: any) => pathFromUrl(m.content)).filter(Boolean) as string[]
+      if (cPaths.length) {
+        await removePaths(service, cPaths)
+        results.direct_storage_deleted = cPaths.length
+      }
+      await service.from('messages').delete().in('conversation_id', convIds)
+      await service.from('conversation_settings').delete().in('conversation_id', convIds)
+      const { error, count } = await service.from('direct_conversations').delete({ count: 'exact' }).in('id', convIds)
+      results.direct_conversations = error ? error.message : count ?? 0
+    } else {
+      results.direct_conversations = 0
+    }
+  } catch (err: any) { results.direct_err = err.message }
+
   // Messages
   {
     const { error, count } = await service
@@ -114,7 +143,7 @@ export async function GET(req: Request) {
       .lt('expires_at', now)
     results.conversation_settings = error ? error.message : count ?? 0
   }
-  // used_usernames: delete older than 24h (all temporary, no exceptions)
+  // used_usernames older than 24h (all temporary)
   {
     const { error, count } = await service
       .from('used_usernames')
@@ -143,6 +172,37 @@ export async function GET(req: Request) {
       .delete({ count: 'exact' })
       .lt('left_at', sevenDaysAgo)
     results.group_exits = error ? error.message : count ?? 0
+  }
+
+  // Purge expired anonymous auth users (no active temporary username / older than 24h)
+  try {
+    const { data: listData } = await service.auth.admin.listUsers({ page: 1, perPage: 1000 })
+    const users = listData?.users || []
+    let deleted = 0
+    for (const u of users) {
+      if (!u.is_anonymous) continue
+      const created = new Date(u.created_at).getTime()
+      if (Date.now() - created < 24 * 3600 * 1000) continue
+      const { data: p } = await service
+        .from('profiles')
+        .select('username_claimed_at')
+        .eq('id', u.id)
+        .maybeSingle()
+      const claimed = p?.username_claimed_at ? new Date(p.username_claimed_at).getTime() : 0
+      if (claimed && Date.now() - claimed < 24 * 3600 * 1000) continue
+      const { data: activeConv } = await service
+        .from('direct_conversations')
+        .select('id')
+        .or(`participant_a.eq.${u.id},participant_b.eq.${u.id}`)
+        .gt('expires_at', now)
+        .limit(1)
+      if (activeConv && activeConv.length) continue
+      const { error: delErr } = await service.auth.admin.deleteUser(u.id)
+      if (!delErr) deleted += 1
+    }
+    results.anonymous_users_purged = deleted
+  } catch (err: any) {
+    results.anonymous_purge_err = err.message
   }
 
   return NextResponse.json(results)

@@ -268,26 +268,25 @@ export default function ChatPage() {
       }
       if (!isUsernameActive(myProfile)) { router.push('/username'); return }
 
-      const { data: targetProfile, error: targetError } = await supabase
-        .from('profiles')
-        .select(PROFILE_COLS)
-        .ilike('username', targetUsername)
-        .maybeSingle()
-
-      if (targetError || !targetProfile || !isUsernameActive(targetProfile)) {
+      // Resolve/create random UUID conversation via server (also validates target active, blocks, offline)
+      const { data: { session } } = await supabase.auth.getSession()
+      const convRes = await fetch('/api/conversations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session?.access_token || ''}`,
+        },
+        body: JSON.stringify({ username: targetUsername }),
+      })
+      const convJson = await convRes.json().catch(() => ({}))
+      if (!convRes.ok || !convJson?.conversation_id || !convJson?.target?.id) {
         setBlocked(true)
         setLoading(false)
         return
       }
+      const targetProfile = convJson.target
       setTargetUser(targetProfile)
-
-      const { data: blocks } = await supabase
-        .from('blocks')
-        .select('id')
-        .or(`and(blocker_id.eq.${user.id},blocked_id.eq.${targetProfile.id}),and(blocker_id.eq.${targetProfile.id},blocked_id.eq.${user.id})`)
-      if (blocks && blocks.length > 0) { setBlocked(true); setLoading(false); return }
-
-      const convId = [myProfile.username, targetProfile.username].sort().join('_')
+      const convId = String(convJson.conversation_id)
       setConversationId(convId)
 
       // Ensure current user has a private key and published public key
@@ -440,7 +439,6 @@ export default function ChatPage() {
           })
         .subscribe()
 
-      // Watch target's public_key so chat unlocks automatically without reload
       targetProfileChannelRef.current = supabase
         .channel(`chat-target-profile-${targetProfile.id}`)
         .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${targetProfile.id}` },

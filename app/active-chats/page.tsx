@@ -21,7 +21,6 @@ export default function ActiveChatsPage() {
   const router = useRouter()
   const [loading, setLoading] = useState(true)
   const [userId, setUserId] = useState<string | null>(null)
-  const [myUsername, setMyUsername] = useState('')
   const [chats, setChats] = useState<ActiveChat[]>([])
   const [ending, setEnding] = useState<string | null>(null)
   const [hint, setHint] = useState('')
@@ -43,17 +42,32 @@ export default function ActiveChatsPage() {
       router.push('/auth')
       return
     }
-    if (myProfile?.status === 'suspended') {
-      router.push('/appeal')
-      return
-    }
-    if (!isUsernameActive(myProfile || {})) {
-      router.push('/username')
-      return
-    }
-    setMyUsername(myProfile!.username!)
+    if (myProfile?.status === 'suspended') { router.push('/appeal'); return }
+    if (!isUsernameActive(myProfile || {})) { router.push('/username'); return }
 
     const nowIso = new Date().toISOString()
+
+    const { data: convRows, error: convErr } = await supabase
+      .from('direct_conversations')
+      .select('id, participant_a, participant_b, expires_at')
+      .or(`participant_a.eq.${user.id},participant_b.eq.${user.id}`)
+      .gt('expires_at', nowIso)
+
+    if (convErr) {
+      setHint(convErr.message)
+      setChats([])
+      setLoading(false)
+      return
+    }
+
+    const convs = convRows || []
+    if (convs.length === 0) {
+      setChats([])
+      setLoading(false)
+      return
+    }
+
+    const convIds = convs.map((c) => String(c.id))
 
     const { data: blockRows } = await supabase
       .from('blocks')
@@ -67,7 +81,8 @@ export default function ActiveChatsPage() {
 
     const { data: msgs, error } = await supabase
       .from('messages')
-      .select('id, conversation_id, sender_id, created_at, deleted, expires_at')
+      .select('id, conversation_id, created_at, deleted, expires_at')
+      .in('conversation_id', convIds)
       .eq('deleted', false)
       .gt('expires_at', nowIso)
       .order('created_at', { ascending: false })
@@ -80,99 +95,54 @@ export default function ActiveChatsPage() {
       return
     }
 
-    type Acc = { conversationId: string; senders: Set<string>; lastAt: string; liveCount: number }
-    const map = new Map<string, Acc>()
+    const agg = new Map<string, { lastAt: string; liveCount: number }>()
     for (const m of msgs || []) {
-      if (!m.conversation_id) continue
-      if (m.deleted === true) continue
-      if (m.expires_at && new Date(m.expires_at).getTime() <= Date.now()) continue
-      const existing = map.get(m.conversation_id)
-      if (!existing) {
-        map.set(m.conversation_id, {
-          conversationId: m.conversation_id,
-          senders: new Set([m.sender_id]),
-          lastAt: m.created_at,
-          liveCount: 1,
-        })
+      const cid = String(m.conversation_id)
+      const cur = agg.get(cid)
+      if (!cur) {
+        agg.set(cid, { lastAt: m.created_at, liveCount: 1 })
       } else {
-        existing.senders.add(m.sender_id)
-        existing.liveCount += 1
-        if (new Date(m.created_at).getTime() > new Date(existing.lastAt).getTime()) {
-          existing.lastAt = m.created_at
+        cur.liveCount += 1
+        if (new Date(m.created_at).getTime() > new Date(cur.lastAt).getTime()) {
+          cur.lastAt = m.created_at
         }
       }
-    }
-
-    const myName = (myProfile!.username || '').toLowerCase()
-    const mine = Array.from(map.values()).filter((c) => {
-      if (c.senders.has(user.id)) return true
-      const parts = c.conversationId.toLowerCase().split('_')
-      return parts.includes(myName)
-    })
-
-    if (mine.length === 0) {
-      setChats([])
-      setLoading(false)
-      return
     }
 
     const otherIds = new Set<string>()
-    for (const c of mine) {
-      for (const sid of c.senders) {
-        if (sid !== user.id) otherIds.add(sid)
-      }
+    const convOther = new Map<string, string>()
+    for (const c of convs) {
+      const cid = String(c.id)
+      const other = c.participant_a === user.id ? c.participant_b : c.participant_a
+      convOther.set(cid, other)
+      otherIds.add(other)
     }
 
+    const idsArray = Array.from(otherIds)
     const { data: profiles } = await supabase
       .from('profiles')
-      .select('id, username, avatar_icon, username_claimed_at')
-      .in('id', Array.from(otherIds).length ? Array.from(otherIds) : ['00000000-0000-0000-0000-000000000000'])
+      .select('id, username, avatar_icon, username_claimed_at, status, is_offline')
+      .in('id', idsArray.length ? idsArray : ['00000000-0000-0000-0000-000000000000'])
 
     const byId = new Map((profiles || []).map((p) => [p.id, p]))
-    const needNames = new Set<string>()
-    for (const c of mine) {
-      const parts = c.conversationId.split('_')
-      for (const p of parts) {
-        if (p && p.toLowerCase() !== myName) needNames.add(p)
-      }
-    }
-
-    let byName = new Map<string, any>()
-    if (needNames.size > 0) {
-      const { data: byUser } = await supabase
-        .from('profiles')
-        .select('id, username, avatar_icon, username_claimed_at')
-        .in('username', Array.from(needNames))
-      byName = new Map((byUser || []).map((p) => [String(p.username).toLowerCase(), p]))
-    }
 
     const list: ActiveChat[] = []
-    for (const c of mine) {
-      if (c.liveCount < 1) continue
-      let other: any = null
-      for (const sid of c.senders) {
-        if (sid !== user.id && byId.has(sid)) {
-          other = byId.get(sid)
-          break
-        }
-      }
-      if (!other) {
-        const parts = c.conversationId.toLowerCase().split('_')
-        for (const p of parts) {
-          if (p !== myName && byName.has(p)) {
-            other = byName.get(p)
-            break
-          }
-        }
-      }
+    for (const c of convs) {
+      const cid = String(c.id)
+      const stats = agg.get(cid)
+      if (!stats || stats.liveCount < 1) continue
+      const otherId = convOther.get(cid)
+      if (!otherId) continue
+      const other = byId.get(otherId)
       if (!other?.username || !isUsernameActive(other)) continue
-      if (blockedIds.has(other.id)) continue
+      if (other.status === 'banned' || other.status === 'suspended') continue
+      if (blockedIds.has(otherId)) continue
       list.push({
-        conversationId: c.conversationId,
+        conversationId: cid,
         otherUsername: other.username,
         otherIcon: other.avatar_icon || '🎭',
-        lastAt: c.lastAt,
-        liveCount: c.liveCount,
+        lastAt: stats.lastAt,
+        liveCount: stats.liveCount,
       })
     }
 
@@ -187,11 +157,23 @@ export default function ActiveChatsPage() {
     if (!userId || ending) return
     setEnding(conversationId)
     const nowIso = new Date().toISOString()
+
     await supabase
       .from('messages')
       .update({ deleted: true, expires_at: nowIso })
       .eq('conversation_id', conversationId)
       .eq('deleted', false)
+
+    await supabase
+      .from('conversation_settings')
+      .delete()
+      .eq('conversation_id', conversationId)
+
+    await supabase
+      .from('direct_conversations')
+      .delete()
+      .eq('id', conversationId)
+
     setChats((prev) => prev.filter((c) => c.conversationId !== conversationId))
     setEnding(null)
   }

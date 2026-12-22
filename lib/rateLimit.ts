@@ -24,8 +24,8 @@ export function rateLimit(
   return { ok: true, remaining: limit - cur.count }
 }
 
-export function clientKey(req: Request, userId?: string) {
-  const fwd = req.headers.get('x-forwarded-for') || ''
-  const ip = fwd.split(',')[0]?.trim() || 'unknown'
-  return userId ? `${userId}:${ip}` : ip
+export function clientKey(_req: Request, userId?: string | null) {
+  // Do not use or store IP addresses in rate-limit keys.
+  // Authenticated routes pass userId; unauthenticated fallback uses one bucket.
+  return userId ? `u:${userId}` : 'anon'
 }
